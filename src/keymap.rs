@@ -543,6 +543,34 @@ impl Keymap {
             .filter(|(_, keys)| !keys.is_empty())
             .collect()
     }
+
+    /// Every action and its keys, unbound ones included, as `[keys.*]` tables to copy
+    /// into the config.
+    pub fn listing(&self) -> String {
+        let mut out = String::new();
+        for context in Context::ALL {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            let _ = writeln!(out, "[keys.{}]", context.name());
+            for (_, action, _) in DEFAULT_BINDINGS.iter().filter(|(c, _, _)| *c == context) {
+                let keys: Vec<String> = self
+                    .keys_for(context, *action)
+                    .iter()
+                    // A JSON string is a valid TOML basic string.
+                    .map(|k| serde_json::Value::String(k.to_spec()).to_string())
+                    .collect();
+                let _ = writeln!(
+                    out,
+                    "{} = [{}]  # {}",
+                    action.name(),
+                    keys.join(", "),
+                    action.description_in(context)
+                );
+            }
+        }
+        out
+    }
 }
 
 impl Default for Keymap {
@@ -629,6 +657,25 @@ mod tests {
 
     fn press(code: KeyCode, mods: KeyModifiers) -> KeyEvent {
         KeyEvent::new(code, mods)
+    }
+
+    #[test]
+    fn listing_round_trips() {
+        let user: UserKeys = BTreeMap::from([(
+            "list".to_owned(),
+            BTreeMap::from([
+                (
+                    "down".to_owned(),
+                    vec!["ctrl-e".to_owned(), "\"".to_owned()],
+                ),
+                ("top".to_owned(), vec![]),
+            ]),
+        )]);
+        let keymap = resolve(&user).unwrap();
+        let listing = keymap.listing();
+        assert!(listing.contains("top = []"), "{listing}");
+        let parsed: BTreeMap<String, UserKeys> = toml::from_str(&listing).unwrap();
+        assert_eq!(resolve(&parsed["keys"]).unwrap(), keymap);
     }
 
     #[test]

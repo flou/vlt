@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use vlt::app::{Action, App, Effect, Viewport};
 use vlt::cli::{Cli, Command as Cmd};
 use vlt::clipboard::Clipboard;
-use vlt::config::Config;
+use vlt::config::{self, Config};
 use vlt::index::crawler;
 use vlt::logging::{self, LogHandle};
 use vlt::vault::RequestStats;
@@ -28,10 +28,17 @@ use vlt::{cache, check, ui};
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // Commands that need no Vault address run before the config is resolved.
-    if let Cmd::InitConfig { force } = cli.action() {
-        let path = Config::write_example(cli.config.as_deref(), *force)?;
-        println!("wrote {}", path.display());
-        return Ok(());
+    match cli.action() {
+        Cmd::InitConfig { force } => {
+            let path = Config::write_example(cli.config.as_deref(), *force)?;
+            println!("wrote {}", path.display());
+            return Ok(());
+        }
+        Cmd::Keys => {
+            print!("{}", config::load_keymap(cli.config.as_deref())?.listing());
+            return Ok(());
+        }
+        Cmd::Run | Cmd::Ls | Cmd::Check => {}
     }
     let log = logging::init(cache::default_dir().as_deref());
     let loaded = Config::load(
@@ -52,12 +59,12 @@ async fn main() -> anyhow::Result<()> {
     match cli.action() {
         Cmd::Ls => print_index(&config).await,
         Cmd::Check => {
-            let found = vlt::config::find_token(config.profile());
+            let found = config::find_token(config.profile());
             let verdict = check::run(&config, found, &mut std::io::stdout()).await?;
             std::process::exit(verdict.exit_code());
         }
         Cmd::Run => tui(config, cli.no_cache, &log).await,
-        Cmd::InitConfig { .. } => unreachable!("handled above"),
+        Cmd::InitConfig { .. } | Cmd::Keys => Ok(()),
     }
 }
 

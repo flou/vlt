@@ -188,19 +188,7 @@ impl Config {
         cli_profile: Option<&str>,
         cli_addr: Option<&str>,
     ) -> anyhow::Result<Self> {
-        let explicit = path.is_some();
-        let path = path.map(Path::to_path_buf).or_else(Self::default_path);
-        let (file, used) = match path {
-            Some(p) if p.exists() => {
-                let text = std::fs::read_to_string(&p)
-                    .with_context(|| format!("reading {}", p.display()))?;
-                let file =
-                    toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
-                (file, Some(p))
-            }
-            Some(p) if explicit => bail!("config file {} does not exist", p.display()),
-            _ => (FileConfig::default(), None),
-        };
+        let (file, used) = read_file(path)?;
         let mut config = resolve(
             file,
             cli_profile,
@@ -209,6 +197,29 @@ impl Config {
         )?;
         config.file = used;
         Ok(config)
+    }
+}
+
+/// The key bindings from the config file's `[keys]` tables, for `vlt keys`; unlike
+/// [`Config::load`], it needs no Vault address.
+pub fn load_keymap(path: Option<&Path>) -> anyhow::Result<Keymap> {
+    let (file, _) = read_file(path)?;
+    keymap::resolve(&file.keys).context("in the [keys] tables")
+}
+
+/// Parses the config file at `path`, else at the default path; with no file
+/// there, the defaults. Returns the file actually read.
+fn read_file(path: Option<&Path>) -> anyhow::Result<(FileConfig, Option<PathBuf>)> {
+    let explicit = path.is_some();
+    match path.map(Path::to_path_buf).or_else(Config::default_path) {
+        Some(p) if p.exists() => {
+            let text =
+                std::fs::read_to_string(&p).with_context(|| format!("reading {}", p.display()))?;
+            let file = toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
+            Ok((file, Some(p)))
+        }
+        Some(p) if explicit => bail!("config file {} does not exist", p.display()),
+        _ => Ok((FileConfig::default(), None)),
     }
 }
 

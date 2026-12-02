@@ -40,6 +40,8 @@ pub enum Command {
     Ls,
     /// Check the profile's config, token and access to Vault, without the TUI.
     Check,
+    /// Print every action and its keys, remapping applied, as `[keys.*]` config.
+    Keys,
     /// Write a commented example config to the config file path.
     InitConfig {
         /// Overwrite an existing file.
@@ -94,6 +96,12 @@ mod tests {
     fn check_parses() {
         let cli = Cli::parse_from(["vlt", "check", "-p", "dev"]);
         assert!(matches!(cli.action(), Command::Check));
+    }
+
+    #[test]
+    fn keys_parses() {
+        let cli = Cli::parse_from(["vlt", "keys"]);
+        assert!(matches!(cli.action(), Command::Keys));
     }
 
     #[test]

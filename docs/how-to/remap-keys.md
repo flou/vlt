@@ -13,7 +13,7 @@ Keys are grouped by context:
 | `[keys.detail]` | an open secret |
 | `[keys.picker]` | the command palette and the help popup |
 
-Look up the action name (for example `down`, `copy_value`, `open_browser`) in the [key reference](../keys.md).
+Look up the action name (for example `down`, `copy_value`, `open_browser`) in the [key reference](../keys.md), or run `vlt keys`: it prints every action of every context with its keys as `[keys.*]` tables, ready to copy into the config.
 
 ## Replace an action's keys
 
@@ -42,12 +42,12 @@ A key is `[modifier-]*key`: `ctrl-u`, `alt-enter`, `shift-tab`, `G`, `f1`, `?`. 
 
 ## Check the result
 
-Start vlt. A typo stops it with an error naming the problem:
+Run `vlt keys`, or start vlt. A typo stops either with an error naming the problem:
 
 - an unknown table or action lists the valid names;
 - a key bound to two actions in the same table is rejected.
 
-Once vlt starts, press `?`: the help popup shows the keys in effect, your changes included.
+`vlt keys` then prints the keys in effect, your changes included; so does `?` in the app.
 
 ## What you can't remap
 
