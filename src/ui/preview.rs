@@ -88,11 +88,12 @@ fn content(app: &App) -> Vec<Line<'static>> {
         None => (node.name.clone(), String::new()),
         Some(m) => (m.clone(), format!("{}{}/", app.browse.dir, node.name)),
     };
-    let mut lines = vec![
-        Line::styled(format!(" {}/", node.name), bold),
-        Line::styled(format!(" {mount}/{dir}"), DIM),
-        Line::raw(""),
-    ];
+    let mut lines = vec![Line::styled(format!(" {}/", node.name), bold)];
+    // A mount's full path is its name: don't say it twice.
+    if !dir.is_empty() {
+        lines.push(Line::styled(format!(" {mount}/{dir}"), DIM));
+    }
+    lines.push(Line::raw(""));
     if node.kind == NodeKind::Unlisted {
         lines.push(Line::styled(
             " No list permission: its secrets are not indexed.",
