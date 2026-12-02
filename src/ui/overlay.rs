@@ -100,14 +100,50 @@ const QUERY_KEYS: &[(&str, &str)] = &[
     ),
 ];
 
-fn key_row(keys: &str, what: &str) -> Line<'static> {
-    Line::from(vec![
-        Span::styled(
-            format!("  {keys:<18}"),
-            Style::new().add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(what.to_owned()),
-    ])
+/// The key column of the help: two columns of indent and room for the longest default
+/// binding (`esc q backspace h left`).
+const KEY_COL: usize = 24;
+
+/// `text` broken at word boundaries into lines of at most `room` columns (a longer word
+/// keeps its own line).
+fn wrap_words(text: &str, room: usize) -> Vec<String> {
+    let mut chunks: Vec<String> = vec![String::new()];
+    for word in text.split_whitespace() {
+        let last = chunks.last_mut().expect("starts with one chunk");
+        if !last.is_empty() && last.chars().count() + 1 + word.chars().count() > room {
+            chunks.push(word.to_owned());
+        } else {
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(word);
+        }
+    }
+    chunks
+}
+
+/// A key row, its description wrapped at word boundaries to the `inner` columns the popup
+/// has, continuation lines indented under the first word of the description.
+fn key_row(keys: &str, what: &str, inner: usize) -> Vec<Line<'static>> {
+    let keys_cols = format!("  {keys}").chars().count();
+    let indent = KEY_COL.max(keys_cols + 1);
+    let room = inner.saturating_sub(indent).max(10);
+    let chunks = wrap_words(what, room);
+    chunks
+        .into_iter()
+        .enumerate()
+        .map(|(i, chunk)| {
+            let lead = if i == 0 {
+                Span::styled(
+                    format!("  {keys:<width$}", width = indent - 2),
+                    Style::new().add_modifier(Modifier::BOLD),
+                )
+            } else {
+                Span::raw(" ".repeat(indent))
+            };
+            Line::from(vec![lead, Span::raw(chunk)])
+        })
+        .collect()
 }
 
 fn section(title: &str) -> Line<'static> {
@@ -119,7 +155,7 @@ fn section(title: &str) -> Line<'static> {
 
 /// The help body, generated from the keymap in effect. The keys of the screen the user
 /// came from come first, so the popup answers "what can I do here" without scrolling.
-pub fn help_lines(keymap: &Keymap, mode: Mode) -> Vec<Line<'static>> {
+pub fn help_lines(keymap: &Keymap, mode: Mode, inner: usize) -> Vec<Line<'static>> {
     let here = match mode {
         Mode::Detail => Context::Detail,
         Mode::Search | Mode::Browse => Context::List,
@@ -130,7 +166,7 @@ pub fn help_lines(keymap: &Keymap, mode: Mode) -> Vec<Line<'static>> {
             lines.push(Line::raw(""));
         }
         lines.push(section("Search query"));
-        lines.extend(QUERY_KEYS.iter().map(|(k, w)| key_row(k, w)));
+        lines.extend(QUERY_KEYS.iter().flat_map(|(k, w)| key_row(k, w, inner)));
     };
     let context = |lines: &mut Vec<Line<'static>>, context: Context| {
         if !lines.is_empty() {
@@ -139,7 +175,11 @@ pub fn help_lines(keymap: &Keymap, mode: Mode) -> Vec<Line<'static>> {
         lines.push(section(context.title()));
         for (action, keys) in keymap.bindings(context) {
             let keys: Vec<String> = keys.iter().map(|k| k.short()).collect();
-            lines.push(key_row(&keys.join(" "), action.description_in(context)));
+            lines.extend(key_row(
+                &keys.join(" "),
+                action.description_in(context),
+                inner,
+            ));
         }
     };
     if mode == Mode::Search {
@@ -153,16 +193,22 @@ pub fn help_lines(keymap: &Keymap, mode: Mode) -> Vec<Line<'static>> {
         query(&mut lines);
     }
     lines.push(Line::raw(""));
-    lines.push(Line::styled(
-        "Remap keys in ~/.config/vlt/config.toml, see docs/keys.md. vlt never writes to Vault.",
-        DIM,
-    ));
+    lines.extend(
+        wrap_words(
+            "Remap keys in ~/.config/vlt/config.toml, see docs/keys.md. vlt never writes to Vault.",
+            inner,
+        )
+        .into_iter()
+        .map(|line| Line::styled(line, DIM)),
+    );
     lines
 }
 
 /// Draws the help scrolled by `scroll` lines; returns its body height and line count.
 pub fn help(f: &mut Frame, area: Rect, app: &App, scroll: usize) -> (usize, usize) {
-    let lines = help_lines(&app.keymap, app.mode);
+    // The popup is at most 84 columns wide, less its border; wrap to what it really has.
+    let inner = usize::from(84.min(area.width.saturating_sub(2))).saturating_sub(2);
+    let lines = help_lines(&app.keymap, app.mode, inner);
     let count = lines.len();
     let popup = centered(area, 84, count as u16 + 2);
     let height = popup.height.saturating_sub(2) as usize;
@@ -188,7 +234,7 @@ mod tests {
     use super::*;
 
     fn first_section(mode: Mode) -> String {
-        help_lines(&Keymap::default(), mode)[0].to_string()
+        help_lines(&Keymap::default(), mode, 82)[0].to_string()
     }
 
     #[test]
@@ -196,5 +242,33 @@ mod tests {
         assert_eq!(first_section(Mode::Search), "Search query");
         assert_eq!(first_section(Mode::Browse), "Results and browser");
         assert_eq!(first_section(Mode::Detail), "Secret");
+    }
+
+    #[test]
+    fn no_help_line_is_wider_than_the_popup_and_no_word_is_lost() {
+        for inner in [82, 60, 44] {
+            let lines = help_lines(&Keymap::default(), Mode::Detail, inner);
+            for line in &lines {
+                assert!(
+                    line.width() <= inner,
+                    "{} columns in {inner}: {line}",
+                    line.width()
+                );
+            }
+            let text: String = lines
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let words: Vec<&str> = text.split_whitespace().collect();
+            // A description that was wrapped keeps its words, in order.
+            for phrase in ["clipboard auto-clears)", "back to the fields)"] {
+                let want: Vec<&str> = phrase.split_whitespace().collect();
+                assert!(
+                    words.windows(want.len()).any(|w| w == want.as_slice()),
+                    "{phrase:?} lost at width {inner}"
+                );
+            }
+        }
     }
 }
