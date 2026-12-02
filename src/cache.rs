@@ -11,10 +11,13 @@ use crate::index::Index;
 
 const FORMAT_VERSION: u32 = 1;
 
-/// The part of the file that is read back once [`Header`] has accepted it.
+/// The file as read back, in one pass. `index` is optional so that an older
+/// format without one still parses far enough to be recognised as old.
 #[derive(Deserialize)]
 struct CacheFile {
-    index: Index,
+    version: u32,
+    addr: String,
+    index: Option<Index>,
 }
 
 /// [`CacheFile`] as written: borrows the index, so saving does not copy it.
@@ -61,11 +64,12 @@ pub enum Saved {
     Unreadable(String),
 }
 
-/// The fields every format version has, read first so an older file is told
-/// apart from a broken one.
+/// The fields every format version has. Only used on the error path, to tell an
+/// older file whose index has another shape from a broken one.
 #[derive(Deserialize)]
 struct Header {
     version: u32,
+    #[allow(dead_code)]
     addr: String,
 }
 
@@ -76,26 +80,30 @@ pub fn inspect(dir: &Path, profile: &str, addr: &str) -> Saved {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Saved::Missing,
         Err(e) => return Saved::Unreadable(e.to_string()),
     };
-    let header: Header = match serde_json::from_slice(&bytes) {
-        Ok(header) => header,
-        Err(e) => return Saved::Unreadable(e.to_string()),
+    let file: CacheFile = match serde_json::from_slice(&bytes) {
+        Ok(file) => file,
+        Err(e) => {
+            // An older format may have an index this one cannot read.
+            return match serde_json::from_slice::<Header>(&bytes) {
+                Ok(h) if h.version != FORMAT_VERSION => Saved::OldFormat,
+                _ => Saved::Unreadable(e.to_string()),
+            };
+        }
     };
-    if header.version != FORMAT_VERSION {
+    if file.version != FORMAT_VERSION {
         return Saved::OldFormat;
     }
-    if header.addr != addr {
-        return Saved::OtherAddr(header.addr);
+    if file.addr != addr {
+        return Saved::OtherAddr(file.addr);
     }
-    match serde_json::from_slice::<CacheFile>(&bytes) {
-        Ok(mut file) => {
-            // Lookups binary-search `entries`, so a hand-edited or damaged file must
-            // not be trusted to be ordered.
-            file.index.entries.sort_unstable();
-            file.index.entries.dedup();
-            Saved::Found(file.index)
-        }
-        Err(e) => Saved::Unreadable(e.to_string()),
-    }
+    let Some(mut index) = file.index else {
+        return Saved::Unreadable("missing field `index`".into());
+    };
+    // Lookups binary-search `entries`, so a hand-edited or damaged file must not be
+    // trusted to be ordered.
+    index.entries.sort_unstable();
+    index.entries.dedup();
+    Saved::Found(index)
 }
 
 /// Loads the cached index for `profile`, ignoring it if it was written for
@@ -258,6 +266,35 @@ mod tests {
         };
         let paths: Vec<_> = index.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["a", "m", "z"]);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn inspect_classifies_odd_files() {
+        let dir = temp_dir("odd");
+        fs::create_dir_all(&dir).unwrap();
+        let check = |text: &str| {
+            fs::write(path(&dir, "p"), text).unwrap();
+            inspect(&dir, "p", "a")
+        };
+        // An older format whose index has another shape is old, not broken.
+        assert_eq!(
+            check(r#"{"version":0,"addr":"a","index":{"entries":[1,2]}}"#),
+            Saved::OldFormat
+        );
+        // Another address is told apart before the index is looked at.
+        assert_eq!(
+            check(&format!(r#"{{"version":{FORMAT_VERSION},"addr":"b"}}"#)),
+            Saved::OtherAddr("b".into())
+        );
+        // No `addr`, or no index in the current format: unreadable.
+        for text in [
+            format!(r#"{{"version":{FORMAT_VERSION},"index":{{}}}}"#),
+            format!(r#"{{"version":{FORMAT_VERSION},"addr":"a"}}"#),
+            r#"{"version":0}"#.to_string(),
+        ] {
+            assert!(matches!(check(&text), Saved::Unreadable(_)), "{text}");
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
