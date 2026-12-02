@@ -11,11 +11,18 @@ use crate::index::Index;
 
 const FORMAT_VERSION: u32 = 1;
 
-#[derive(Serialize, Deserialize)]
+/// The part of the file that is read back once [`Header`] has accepted it.
+#[derive(Deserialize)]
 struct CacheFile {
-    version: u32,
-    addr: String,
     index: Index,
+}
+
+/// [`CacheFile`] as written: borrows the index, so saving does not copy it.
+#[derive(Serialize)]
+struct CacheFileRef<'a> {
+    version: u32,
+    addr: &'a str,
+    index: &'a Index,
 }
 
 /// Where the index cache and the log live: `$VLT_CACHE_DIR`, else the
@@ -138,10 +145,10 @@ fn unique_tmp(target: &Path) -> PathBuf {
 pub fn save(dir: &Path, profile: &str, addr: &str, index: &Index) -> io::Result<()> {
     ensure_private_dir(dir)?;
     let target = path(dir, profile);
-    let json = serde_json::to_vec(&CacheFile {
+    let json = serde_json::to_vec(&CacheFileRef {
         version: FORMAT_VERSION,
-        addr: addr.to_owned(),
-        index: index.clone(),
+        addr,
+        index,
     })?;
 
     // `create_new` so the file is always ours and gets the `0600` mode: a leftover or

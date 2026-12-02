@@ -209,6 +209,8 @@ struct Runtime<'a> {
     clipboard: Clipboard,
     cache_dir: Option<PathBuf>,
     cache: CacheUse,
+    /// The latest cache write, so the next one and the exit can wait for it.
+    pending_save: Option<tokio::task::JoinHandle<()>>,
 }
 
 type Worker = (
@@ -313,11 +315,14 @@ impl Runtime<'_> {
                 },
                 Effect::SaveCache => {
                     let profile = self.config.profile();
-                    if let Some(dir) = &self.cache_dir
-                        && let Err(e) =
-                            cache::save(dir, &profile.cache_name(), &profile.addr, &app.index)
-                    {
-                        tracing::warn!("saving index cache: {e}");
+                    if let Some(dir) = &self.cache_dir {
+                        self.pending_save = Some(spawn_save(
+                            self.pending_save.take(),
+                            dir.clone(),
+                            profile.cache_name(),
+                            profile.addr.clone(),
+                            Arc::clone(&app.index),
+                        ));
                     }
                 }
                 Effect::OpenUrl(url) => match open_url(&url) {
@@ -339,6 +344,30 @@ impl Runtime<'_> {
             }
         }
     }
+}
+
+/// Writes the index cache off the UI task: serializing megabytes of JSON and
+/// fsyncing would otherwise stall input. Each save waits for the one before it,
+/// so the newest index is always the last one written and two writers never
+/// share the temporary file. A failure is logged, as it always was.
+fn spawn_save(
+    previous: Option<tokio::task::JoinHandle<()>>,
+    dir: PathBuf,
+    name: String,
+    addr: String,
+    index: Arc<vlt::index::Index>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if let Some(previous) = previous {
+            let _ = previous.await;
+        }
+        let saved = tokio::task::spawn_blocking(move || cache::save(&dir, &name, &addr, &index));
+        match saved.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::warn!("saving index cache: {e}"),
+            Err(e) => tracing::warn!("saving index cache: {e}"),
+        }
+    })
 }
 
 /// Hands `url` to the desktop's opener, detached from the terminal.
@@ -482,6 +511,7 @@ async fn run(
         clipboard,
         cache_dir: cache::default_dir(),
         cache,
+        pending_save: None,
     };
     let (mut app, effects) = rt.new_app();
     rt.apply(&mut app, effects);
@@ -535,6 +565,11 @@ async fn run(
             frames.mark();
         }
     }
+    // Let a cache write still in flight finish; the rename is atomic, but a crawl
+    // that just completed should not be lost to a quick quit.
+    if let Some(save) = rt.pending_save.take() {
+        let _ = save.await;
+    }
     // Dropping `rt` clears the clipboard, on this path and on every early return.
     Ok(())
 }
@@ -542,6 +577,36 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn chained_saves_leave_the_newest_index_on_disk() {
+        use vlt::index::{Index, SecretEntry};
+        let dir = std::env::temp_dir().join(format!("vlt-test-spawn-save-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let index = |path: &str| {
+            Arc::new(Index {
+                mounts: vec!["m".into()],
+                entries: vec![SecretEntry {
+                    mount: "m".into(),
+                    path: path.into(),
+                }],
+                unlisted: vec![],
+                indexed_at: None,
+            })
+        };
+        let first = spawn_save(None, dir.clone(), "p".into(), "a".into(), index("one"));
+        let second = spawn_save(
+            Some(first),
+            dir.clone(),
+            "p".into(),
+            "a".into(),
+            index("two"),
+        );
+        second.await.unwrap();
+        let saved = cache::load(&dir, "p", "a").unwrap();
+        assert_eq!(saved.entries[0].path, "two");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn the_first_frame_is_always_drawn() {

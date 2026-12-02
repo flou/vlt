@@ -95,6 +95,32 @@ pub struct Index {
     pub indexed_at: Option<SystemTime>,
 }
 
+/// How many entries `new` has that `old` lacks, and how many `old` has that
+/// `new` lacks. Both lists must be sorted and unique, as `Index::entries` is:
+/// one merge walk replaces two hash sets of every entry.
+pub fn diff_counts(old: &[SecretEntry], new: &[SecretEntry]) -> (usize, usize) {
+    use std::cmp::Ordering;
+    let (mut i, mut j) = (0, 0);
+    let (mut added, mut removed) = (0, 0);
+    while i < old.len() && j < new.len() {
+        match old[i].cmp(&new[j]) {
+            Ordering::Equal => {
+                i += 1;
+                j += 1;
+            }
+            Ordering::Less => {
+                removed += 1;
+                i += 1;
+            }
+            Ordering::Greater => {
+                added += 1;
+                j += 1;
+            }
+        }
+    }
+    (added + (new.len() - j), removed + (old.len() - i))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum NodeKind {
     Dir,
@@ -111,7 +137,16 @@ pub struct Node {
 
 impl Index {
     pub fn full_paths(&self) -> Vec<String> {
-        self.entries.iter().map(SecretEntry::full_path).collect()
+        self.entries
+            .iter()
+            .map(|e| {
+                let mut s = String::with_capacity(e.mount.len() + 1 + e.path.len());
+                s.push_str(&e.mount);
+                s.push('/');
+                s.push_str(&e.path);
+                s
+            })
+            .collect()
     }
 
     /// Add a secret found outside the crawl; `false` if it was already there.
@@ -237,6 +272,39 @@ mod tests {
             ],
             indexed_at: None,
         }
+    }
+
+    fn hash_set_counts(old: &[SecretEntry], new: &[SecretEntry]) -> (usize, usize) {
+        use std::collections::HashSet;
+        let o: HashSet<&SecretEntry> = old.iter().collect();
+        let n: HashSet<&SecretEntry> = new.iter().collect();
+        (n.difference(&o).count(), o.difference(&n).count())
+    }
+
+    #[test]
+    fn diff_counts_matches_the_set_difference() {
+        let e = |p: &str| entry("m", p);
+        let cases: Vec<(Vec<SecretEntry>, Vec<SecretEntry>)> = vec![
+            (vec![], vec![]),
+            (vec![], vec![e("a"), e("b")]),
+            (vec![e("a"), e("b")], vec![]),
+            (vec![e("a"), e("b")], vec![e("a"), e("b")]),
+            (vec![e("a"), e("c"), e("e")], vec![e("b"), e("c"), e("d")]),
+            (vec![e("a"), e("b")], vec![e("c"), e("d")]),
+            (vec![entry("a", "z")], vec![entry("b", "a")]),
+        ];
+        for (old, new) in &cases {
+            assert_eq!(diff_counts(old, new), hash_set_counts(old, new));
+        }
+        let old: Vec<_> = (0..1000)
+            .filter(|i| i % 3 != 0)
+            .map(|i| e(&format!("{i:05}")))
+            .collect();
+        let new: Vec<_> = (0..1000)
+            .filter(|i| i % 5 != 0)
+            .map(|i| e(&format!("{i:05}")))
+            .collect();
+        assert_eq!(diff_counts(&old, &new), hash_set_counts(&old, &new));
     }
 
     #[test]

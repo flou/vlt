@@ -10,7 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use secrecy::{ExposeSecret, SecretString};
 
 use crate::index::crawler::Progress;
-use crate::index::{Index, Node, NodeKind, Scope, SecretEntry};
+use crate::index::{Index, Node, NodeKind, Scope, SecretEntry, diff_counts};
 use crate::input::{self, Edit, Input};
 use crate::keymap::{Action as KeyAction, Context, Keymap};
 use crate::logging::LogBuffer;
@@ -228,7 +228,9 @@ pub struct App {
     /// Set by `--offline`: the saved index is used as it is, and only `^R` crawls.
     pub offline: bool,
 
-    pub index: Index,
+    /// Shared so the runtime can hand a snapshot to the cache writer without a copy;
+    /// mutate through `Arc::make_mut`.
+    pub index: Arc<Index>,
     /// Full paths, parallel to `index.entries`; the search haystack.
     pub paths: Vec<String>,
     searcher: Searcher,
@@ -310,7 +312,7 @@ impl App {
             scope: None,
             refresh_every,
             offline,
-            index: Index::default(),
+            index: Arc::default(),
             paths: Vec::new(),
             searcher: Searcher::default(),
             search_memo: Narrowing::default(),
@@ -609,7 +611,9 @@ impl App {
             Ok(data) => {
                 detail.table.select((!data.fields.is_empty()).then_some(0));
                 detail.state = DetailState::Loaded(data);
-                if std::mem::take(&mut detail.unindexed) && self.index.insert(entry) {
+                if std::mem::take(&mut detail.unindexed)
+                    && Arc::make_mut(&mut self.index).insert(entry)
+                {
                     self.reindex_paths();
                     self.flash("This secret was not indexed yet: added", false);
                     return vec![Effect::SaveCache];
@@ -618,7 +622,7 @@ impl App {
             }
             Err(VaultError::NotFound) => {
                 detail.state = DetailState::Failed(VaultError::NotFound);
-                if self.index.remove(&entry) {
+                if Arc::make_mut(&mut self.index).remove(&entry) {
                     self.reindex_paths();
                     self.flash("Secret no longer exists; removed from the index", true);
                     return vec![Effect::SaveCache];
@@ -638,21 +642,27 @@ impl App {
     // ---------------------------------------------------------------- index
 
     fn install_index(&mut self, index: Index) {
-        self.index = index;
+        self.index = Arc::new(index);
         self.reindex_paths();
     }
 
     /// Swap in a fresh index, keeping the user's place and reporting changes.
     fn replace_index(&mut self, index: Index) {
         let had_index = self.index.indexed_at.is_some();
-        let old: HashSet<&SecretEntry> = self.index.entries.iter().collect();
-        let new: HashSet<&SecretEntry> = index.entries.iter().collect();
-        let added = new.difference(&old).count();
-        let removed = old.difference(&new).count();
+        let (added, removed) = diff_counts(&self.index.entries, &index.entries);
         if had_index && (added > 0 || removed > 0) {
             self.flash(format!("Index updated: +{added} −{removed}"), false);
         }
-        self.install_index(index);
+        if added == 0 && removed == 0 {
+            // Same secrets (both lists are sorted and unique), so `paths`, the hits
+            // and the search selection stay valid; only the browser can differ,
+            // through the unlisted directories.
+            self.index = Arc::new(index);
+            let keep_node = self.selected_node().cloned();
+            self.refresh_browse(keep_node.as_ref());
+        } else {
+            self.install_index(index);
+        }
     }
 
     /// Rebuild the search and browse listings after the index changed, keeping
@@ -967,7 +977,7 @@ impl App {
 
     /// Open whatever `input` points at, indexed or not.
     fn go(&mut self, input: &str) -> Vec<Effect> {
-        match target::parse(input, &self.index) {
+        match target::parse(input, &*self.index) {
             None if input.trim().is_empty() => Vec::new(),
             None => {
                 self.flash(format!("Not a Vault path: {}", input.trim()), true);
@@ -2310,6 +2320,20 @@ mod tests {
     }
 
     #[test]
+    fn an_unchanged_recrawl_keeps_the_listings_and_says_nothing() {
+        let mut app = app_with_stg_api_selected();
+        let paths = app.paths.clone();
+        let hits = app.hits.len();
+        let mut index = sample_index();
+        index.indexed_at = Some(SystemTime::now());
+        finish_crawl_with(&mut app, index);
+        assert_eq!(app.paths, paths);
+        assert_eq!(app.hits.len(), hits);
+        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
+        assert!(app.flash.is_none());
+    }
+
+    #[test]
     fn reindex_keeps_selection_when_an_entry_is_added_before_it() {
         let mut app = app_with_stg_api_selected();
         let mut index = sample_index();
@@ -2410,7 +2434,7 @@ mod tests {
         finish_crawl_with(&mut app, index);
         app.browse_to(&entry("stg/payments/stripe/api"));
         assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
-        let mut index = app.index.clone();
+        let mut index = (*app.index).clone();
         index.entries.push(entry("stg/payments/stripe/aaa"));
         index.entries.sort();
         finish_crawl_with(&mut app, index);
