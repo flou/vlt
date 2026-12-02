@@ -66,7 +66,15 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     let list = super::preview::split(f, list, app);
     if app.browse.nodes.is_empty() {
         f.render_widget(
-            Paragraph::new(vec![Line::raw(""), Line::styled("  Empty directory", DIM)]),
+            Paragraph::new(vec![
+                Line::raw(""),
+                Line::styled("  Nothing indexed in this directory", DIM),
+                Line::styled(
+                    "  It may be empty, or this token may not be allowed to list it:",
+                    DIM,
+                ),
+                Line::styled("  open a secret here with : and its full path.", DIM),
+            ]),
             list,
         );
         return list.height as usize;

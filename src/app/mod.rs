@@ -674,7 +674,7 @@ impl App {
                 self.browse.state.select(Some(0));
                 self.refresh_browse(None);
                 if self.browse.nodes.is_empty() {
-                    self.flash("Nothing indexed there (^R re-indexes)", true);
+                    self.flash("Nothing indexed there: empty, or not listable with this token (^R re-indexes)", true);
                 }
                 Vec::new()
             }
