@@ -19,7 +19,7 @@ If you paste while no text field has the focus, vlt opens the `:` prompt with th
 | `vault read` command | `vault read secrets/data/app/prd/db` |
 | Web UI URL | `https://vault.example/ui/vault/secrets/secrets/kv/app%2Fprd%2Fdb/details?version=2` |
 
-Quotes around the text are ignored. Command flags such as `-field`, `-version` and `-namespace` are skipped. Web UI URLs from both the current UI (`…/kv/…`) and the older one (`…/show/…`, `…/list/…`) are understood.
+Quotes around the text are ignored. Command flags such as `-field`, `-version`, `-namespace`, `-ca-cert`, `-client-cert` and `-wrap-ttl` are skipped, together with their value, and quoted paths (`'team #1/a b'`) are read the way a shell would. Web UI URLs from both the current UI (`…/kv/…`) and the older one (`…/show/…`, `…/list/…`) are understood.
 
 A path that ends with `/`, or that the index knows as a directory, opens in the directory browser. Anything else opens as a secret.
 

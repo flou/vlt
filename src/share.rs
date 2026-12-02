@@ -457,12 +457,12 @@ mod tests {
             mount: "team/kv".into(),
             dir: "team #1/50% off?/a b/".into(),
         };
-        for (target, odd_chars) in [
-            (secret(), false),
-            (dir("app/"), false),
-            (dir(""), false),
-            (odd_dir, true),
-            (odd("team #1/a?b%c d"), true),
+        for target in [
+            secret(),
+            dir("app/"),
+            dir(""),
+            odd_dir,
+            odd("team #1/a?b%c d"),
         ] {
             for ui in [WebUi::Kv, WebUi::Legacy] {
                 let url = ui_url("https://v.example", &target, None, ui);
@@ -472,10 +472,8 @@ mod tests {
                     "{url}"
                 );
             }
-            if !odd_chars {
-                let cmd = command(&target, None);
-                assert_eq!(crate::target::parse(&cmd, &NoIndex), Some(target));
-            }
+            let cmd = command(&target, None);
+            assert_eq!(crate::target::parse(&cmd, &NoIndex), Some(target), "{cmd}");
         }
     }
 

@@ -57,10 +57,15 @@ pub fn parse(input: &str, known: &impl Known) -> Option<Target> {
 }
 
 fn parse_any(input: &str, known: &impl Known) -> Option<Target> {
-    let input = input
-        .trim()
-        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
-        .trim();
+    let input = input.trim();
+    // A command keeps its own quotes; stripping them would unbalance the last word.
+    let input = if input.starts_with("vault ") {
+        input
+    } else {
+        input
+            .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+            .trim()
+    };
     if input.is_empty() {
         return None;
     }
@@ -132,8 +137,20 @@ fn from_command(input: &str, known: &impl Known) -> Option<Target> {
         "address",
         "namespace",
         "ns",
+        "ca-cert",
+        "ca-path",
+        "client-cert",
+        "client-key",
+        "tls-server-name",
+        "wrap-ttl",
+        "mfa",
+        "header",
+        "agent-address",
+        "log-level",
+        "log-format",
     ];
-    let mut words = input.split_whitespace().skip(1).peekable();
+    let words = shell_words(input)?;
+    let mut words = words.iter().map(String::as_str).skip(1);
     let mut list = false;
     let mut mount = None;
     let mut path = None;
@@ -157,7 +174,7 @@ fn from_command(input: &str, known: &impl Known) -> Option<Target> {
             "kv" | "get" | "read" | "metadata" | "undelete" => {}
             "list" | "ls" => list = true,
             other => {
-                path = Some(other.trim_matches(|c| matches!(c, '"' | '\'')));
+                path = Some(other);
                 break;
             }
         }
@@ -169,6 +186,64 @@ fn from_command(input: &str, known: &impl Known) -> Option<Target> {
         None if list => from_path(path, Some(true), known),
         None => from_path(path, None, known),
     }
+}
+
+/// Split a command line the way a POSIX shell would: whitespace separates words,
+/// single quotes keep everything, double quotes keep everything but `\"` and `\\`,
+/// and a backslash escapes the next character. `None` for an unterminated quote.
+/// Needed because a path copied with `shell_quote` may hold spaces.
+fn shell_words(input: &str) -> Option<Vec<String>> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut chars = input.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            c if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            '\'' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '\'' => break,
+                        c => word.push(c),
+                    }
+                }
+            }
+            '"' => {
+                started = true;
+                loop {
+                    match chars.next()? {
+                        '"' => break,
+                        '\\' => match chars.next()? {
+                            c @ ('"' | '\\') => word.push(c),
+                            c => {
+                                word.push('\\');
+                                word.push(c);
+                            }
+                        },
+                        c => word.push(c),
+                    }
+                }
+            }
+            '\\' => {
+                started = true;
+                word.push(chars.next()?);
+            }
+            c => {
+                started = true;
+                word.push(c);
+            }
+        }
+    }
+    if started {
+        words.push(word);
+    }
+    Some(words)
 }
 
 /// `mount/path`, `/v1/mount/data/path`, `mount/metadata/dir/`. `dir` forces a directory.
@@ -370,6 +445,54 @@ mod tests {
             parse("vault read secrets/data/app/prd/db", &k),
             secret("secrets", "app/prd/db")
         );
+    }
+
+    #[test]
+    fn cli_valued_flags_do_not_leak_into_the_path() {
+        let k = idx();
+        for flags in [
+            "-ca-cert /etc/ca.pem",
+            "-ca-path /etc/ca",
+            "-client-cert /etc/c.pem -client-key /etc/c.key",
+            "-wrap-ttl 5m",
+            "-wrap-ttl=5m",
+            "-tls-server-name vault.internal",
+            "-mfa totp:123456",
+            "-header X-Foo=bar",
+            "--ca-cert /etc/ca.pem",
+        ] {
+            assert_eq!(
+                parse(&format!("vault kv get {flags} secrets/app/prd/db"), &k),
+                secret("secrets", "app/prd/db"),
+                "{flags}"
+            );
+            assert_eq!(
+                parse(
+                    &format!("vault kv get {flags} -mount=secrets app/prd/db"),
+                    &k
+                ),
+                secret("secrets", "app/prd/db"),
+                "{flags}"
+            );
+        }
+    }
+
+    #[test]
+    fn cli_quoted_words() {
+        let k = idx();
+        assert_eq!(
+            parse("vault kv get -mount=secrets 'team #1/a b'", &k),
+            secret("secrets", "team #1/a b")
+        );
+        assert_eq!(
+            parse("vault kv get -mount=secrets \"a b/it's\"", &k),
+            secret("secrets", "a b/it's")
+        );
+        assert_eq!(
+            parse("vault kv get -mount=secrets 'it'\\''s'", &k),
+            secret("secrets", "it's")
+        );
+        assert_eq!(parse("vault kv get -mount=secrets 'oops", &k), None);
     }
 
     #[test]
