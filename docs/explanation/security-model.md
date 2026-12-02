@@ -29,7 +29,9 @@ Every value shows as masked when a secret opens, including in the JSON and YAML 
 
 Copying a value is often safer than revealing it, but a clipboard keeps things long after you've forgotten them and clipboard managers keep history. vlt clears a copied value after 30 seconds, and again when it exits, but only if the clipboard still holds what vlt put there. That way it never wipes something you copied from elsewhere in the meantime. Paths, commands and URLs aren't sensitive and are left alone.
 
-The delay is configurable (`clipboard_clear_secs`). Clipboard managers that record history are outside vlt's reach.
+The delay is configurable (`clipboard_clear_secs`).
+
+Clearing only empties the live clipboard; a clipboard manager that already recorded the value would keep it. So a copy that contains a value is marked with each platform's "don't record this" convention: `org.nspasteboard.ConcealedType` on macOS (honoured by Maccy, Paste and most others), the `x-kde-passwordManagerHint` type on Linux (Klipper and others, on X11 and Wayland), and the exclusion formats on Windows that keep it out of clipboard history and cloud sync. A manager that ignores these conventions still sees the value; vlt can't stop that.
 
 ## A token goes only to its own server
 

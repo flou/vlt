@@ -32,7 +32,7 @@ Values in the JSON and YAML views stay masked on screen until you press `a`. The
 
 ## How long copies stay on the clipboard
 
-Anything that contains a value (`c`, `E`, a JSON or YAML document) is cleared from the clipboard after 30 seconds, and when vlt exits, as long as the clipboard still holds what vlt put there. Paths, commands and URLs are not cleared.
+Anything that contains a value (`c`, `E`, a JSON or YAML document) is cleared from the clipboard after 30 seconds, and when vlt exits, as long as the clipboard still holds what vlt put there. These copies are also marked so that clipboard managers and Windows clipboard history don't record them (see [the security model](../explanation/security-model.md#the-clipboard-forgets)). Paths, commands and URLs are not cleared.
 
 To change the delay, set `clipboard_clear_secs` in the config. `0` turns clearing off:
 
