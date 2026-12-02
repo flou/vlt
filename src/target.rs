@@ -62,9 +62,7 @@ fn parse_any(input: &str, known: &impl Known) -> Option<Target> {
     let input = if input.starts_with("vault ") {
         input
     } else {
-        input
-            .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
-            .trim()
+        input.trim_matches(|c| matches!(c, '"' | '\'' | '`')).trim()
     };
     if input.is_empty() {
         return None;

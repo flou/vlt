@@ -192,8 +192,12 @@ fn block_scalar(value: &str) -> Option<String> {
         Some(_) => return None,
         None => (value, "-"),
     };
+    // YAML takes the block's indentation from its first non-empty line. A value whose
+    // first non-empty line starts with a space would make that line more indented than
+    // the rest, so the block would not read back.
+    let first = body.lines().find(|l| !l.is_empty()).unwrap_or_default();
     let simple = body.contains('\n')
-        && !body.starts_with(' ')
+        && !first.starts_with(' ')
         && !body.contains('\r')
         && body.lines().all(|l| l.trim_end() == l);
     if !simple {
@@ -500,6 +504,62 @@ mod tests {
         // Not exact as a block: quoted instead.
         assert_eq!(yaml(&[("K", "a\nb\n\n")]), "K: \"a\\nb\\n\\n\"");
         assert_eq!(yaml(&[("K", " a\nb")]), "K: \" a\\nb\"");
+    }
+
+    /// Read back `K: |`/`K: |-` as YAML does: the indentation comes from the first
+    /// non-empty line and every later non-empty line must have at least that much.
+    /// There is no YAML parser in the dependency tree, and this is all the block
+    /// form `block_scalar` emits needs. `None` when the text is not a valid block.
+    fn read_block(doc: &str) -> Option<String> {
+        let (head, body) = doc.split_once('\n')?;
+        let keep = match head.strip_prefix("K: |")? {
+            "" => true,
+            "-" => false,
+            _ => return None,
+        };
+        let lines: Vec<&str> = body.split('\n').collect();
+        let indent = lines.iter().find(|l| !l.is_empty())?.len()
+            - lines
+                .iter()
+                .find(|l| !l.is_empty())?
+                .trim_start_matches(' ')
+                .len();
+        let mut out = Vec::new();
+        for l in &lines {
+            if l.is_empty() {
+                out.push("");
+            } else if l.len() >= indent && l[..indent].chars().all(|c| c == ' ') {
+                out.push(&l[indent..]);
+            } else {
+                return None;
+            }
+        }
+        let mut text = out.join("\n");
+        if keep {
+            text.push('\n');
+        }
+        Some(text)
+    }
+
+    #[test]
+    fn yaml_block_scalars_read_back() {
+        for value in [
+            "a\nb",
+            "a\n\nb\n",
+            "a\n  b\nc",
+            "\nx\ny",
+            "\n\nx\ny\n",
+            "a\n b\n",
+        ] {
+            let doc = yaml(&[("K", value)]);
+            assert_eq!(read_block(&doc).as_deref(), Some(value), "{doc:?}");
+        }
+        // A first non-empty line that starts with a space cannot be a block: the
+        // indentation would be taken from it. Quote the value instead.
+        for value in ["\n  x\ny", "\n x\ny\n", " x\ny"] {
+            let doc = yaml(&[("K", value)]);
+            assert_eq!(doc, format!("K: {}", serde_json::to_string(value).unwrap()));
+        }
     }
 
     #[test]
