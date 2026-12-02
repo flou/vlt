@@ -243,7 +243,7 @@ fn wrapped_len(chars: usize, width: usize) -> usize {
 }
 
 /// Continuation lines of a wrapped log line are indented past the timestamp and level.
-const INDENT: usize = 16;
+const INDENT: usize = 19;
 
 /// Hard-wraps `line` at `width` characters.
 fn wrap(line: &str, width: usize) -> impl Iterator<Item = String> {
@@ -295,12 +295,15 @@ mod window_tests {
     }
 
     #[test]
-    fn colour_survives_uptimes_past_ten_thousand_seconds() {
-        let e = entry(Level::ERROR, "12345.678s ERROR boom");
+    fn colour_comes_from_the_stored_level() {
+        let e = entry(Level::ERROR, "14:32:07.123 ERROR boom");
         assert_eq!(entry_style(&e).fg, Some(Color::Red));
-        let e = entry(Level::WARN, "123456.789s  WARN hm");
+        let e = entry(Level::WARN, "14:32:07.123  WARN hm");
         assert_eq!(entry_style(&e).fg, Some(Color::Yellow));
-        assert_eq!(entry_style(&entry(Level::DEBUG, "99999.999s DEBUG x")), DIM);
+        assert_eq!(
+            entry_style(&entry(Level::DEBUG, "14:32:07.123 DEBUG x")),
+            DIM
+        );
     }
 
     #[test]

@@ -4,7 +4,6 @@ use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
 
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
@@ -17,7 +16,7 @@ use tracing_subscriber::{EnvFilter, fmt as fmt_layer};
 /// this is sized to keep a whole startup of a large Vault in view.
 pub const RING_CAPACITY: usize = 2000;
 
-/// One retained log line. The level is stored beside the text because the uptime
+/// One retained log line. The level is stored beside the text because the time of day
 /// prefix grows with the session, so the level cannot be found at a fixed column.
 /// Cloning is cheap: the text is shared.
 #[derive(Debug, Clone)]
@@ -69,10 +68,18 @@ impl LogBuffer {
     }
 }
 
-/// `   1.234s  INFO message`. The uptime is right-aligned to 8 columns but simply
-/// grows past that after about 2.8 hours; nothing may depend on its width.
-fn format_line(uptime_secs: f64, level: Level, message: &str, fields: &str) -> String {
-    format!("{uptime_secs:>8.3}s {level:>5} {message}{fields}")
+/// The local time of day with milliseconds, `14:32:07.123`: 12 columns, so that a log
+/// line can be matched with a Vault audit entry or another tool's output.
+fn clock() -> String {
+    jiff::ZonedDateTime::now()
+        .strftime("%H:%M:%S%.3f")
+        .to_string()
+}
+
+/// `14:32:07.123  INFO message`. Only the stamp's length is relied on (the log panel
+/// indents wrapped lines past it), so it is fixed at 12 columns.
+fn format_line(stamp: &str, level: Level, message: &str, fields: &str) -> String {
+    format!("{stamp} {level:>5} {message}{fields}")
 }
 
 /// Collects an event's message and fields into one line.
@@ -100,11 +107,9 @@ impl Visit for LineVisitor {
     }
 }
 
-/// Feeds lines into the ring, stamped with the time since vlt started: what the panel
-/// is for is telling what happened at startup and in which order.
+/// Feeds lines into the ring, stamped with the local time of day.
 struct RingLayer {
     buffer: LogBuffer,
-    started: Instant,
 }
 
 impl<S> Layer<S> for RingLayer
@@ -117,12 +122,7 @@ where
         let level = *event.metadata().level();
         self.buffer.push(
             level,
-            format_line(
-                self.started.elapsed().as_secs_f64(),
-                level,
-                &visitor.message,
-                &visitor.fields,
-            ),
+            format_line(&clock(), level, &visitor.message, &visitor.fields),
         );
     }
 }
@@ -169,7 +169,6 @@ pub fn init(dir: Option<&Path>) -> LogHandle {
     let buffer = LogBuffer::default();
     let ring = RingLayer {
         buffer: buffer.clone(),
-        started: Instant::now(),
     };
     let file = dir.and_then(|dir| Some((dir.to_path_buf(), open_log_file(dir)?)));
     let (file_layer, appender, path) = match file {
@@ -202,7 +201,6 @@ mod tests {
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::registry().with(RingLayer {
             buffer: buffer.clone(),
-            started: Instant::now(),
         });
         tracing::subscriber::with_default(subscriber, f);
         buffer.lines()
@@ -221,19 +219,25 @@ mod tests {
             "{:?}",
             lines[1]
         );
-        assert!(lines[0].trim_start().starts_with("0.0"), "{:?}", lines[0]);
+        let stamp = &lines[0][..12];
+        let b = stamp.as_bytes();
+        assert!(
+            b[2] == b':' && b[5] == b':' && b[8] == b'.',
+            "a local HH:MM:SS.mmm stamp, got {:?}",
+            lines[0]
+        );
     }
 
     #[test]
-    fn entries_keep_their_level_whatever_the_uptime_width() {
+    fn entries_keep_their_level_and_char_count() {
         let buffer = LogBuffer::default();
-        for secs in [1.5, 9_999.0, 10_000.0, 123_456.789] {
-            buffer.push(Level::ERROR, format_line(secs, Level::ERROR, "boom", ""));
+        for stamp in ["00:00:01.500", "23:59:59.999"] {
+            buffer.push(Level::ERROR, format_line(stamp, Level::ERROR, "boom", ""));
         }
         let entries = buffer.entries();
         assert!(entries.iter().all(|e| e.level == Level::ERROR));
-        assert!(entries[2].text.starts_with("10000.000s ERROR boom"));
-        assert_eq!(entries[3].chars, entries[3].text.chars().count());
+        assert!(entries[1].text.starts_with("23:59:59.999 ERROR boom"));
+        assert_eq!(entries[1].chars, entries[1].text.chars().count());
     }
 
     #[test]
@@ -241,7 +245,6 @@ mod tests {
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::registry().with(RingLayer {
             buffer: buffer.clone(),
-            started: Instant::now(),
         });
         tracing::subscriber::with_default(subscriber, || {
             tracing::warn!("w");
