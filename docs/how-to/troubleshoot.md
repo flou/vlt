@@ -63,4 +63,4 @@ On Linux, vlt needs a running X11 or Wayland session. Over SSH there is no clipb
 
 - Press `L` for the log panel: token, index, last crawl, request counts and recent requests.
 - The full log is in `vlt.log` in the cache directory (see [Files on disk](../reference/files.md)). Set `RUST_LOG=vlt=debug` for more detail.
-- `vlt --print-index` crawls once without the TUI, prints every path to stdout, and reports the request count and time on stderr.
+- `vlt ls` crawls once without the TUI, prints every path to stdout, and reports the request count and time on stderr.

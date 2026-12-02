@@ -1,0 +1,84 @@
+//! Command-line interface. Without a subcommand, vlt opens the TUI.
+
+use std::path::PathBuf;
+
+use clap::{Parser, Subcommand};
+
+/// Fast, read-only TUI for HashiCorp Vault KV v2.
+#[derive(Debug, Parser)]
+#[command(name = "vlt", version)]
+pub struct Cli {
+    /// Profile name from the config file.
+    #[arg(short, long, global = true)]
+    pub profile: Option<String>,
+    /// Vault address, overriding profiles and VAULT_ADDR.
+    #[arg(long, global = true)]
+    pub addr: Option<String>,
+    /// Config file (default: ~/.config/vlt/config.toml).
+    #[arg(long, global = true)]
+    pub config: Option<PathBuf>,
+    /// Confine the session to this `mount/dir` subtree: only it is crawled,
+    /// searched, browsed and read. Repeat for several subtrees.
+    #[arg(long, global = true, value_name = "MOUNT/DIR")]
+    pub path: Vec<String>,
+    /// Ignore the on-disk index cache at startup.
+    #[arg(long, global = true)]
+    pub no_cache: bool,
+    /// Same as `vlt ls`; kept so existing scripts work.
+    #[arg(long, hide = true)]
+    pub print_index: bool,
+
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Start the TUI (the default).
+    Run,
+    /// Crawl, print every indexed path to stdout and exit (timing on stderr).
+    Ls,
+}
+
+impl Cli {
+    /// The subcommand to run, `--print-index` counting as `ls`.
+    pub fn action(&self) -> &Command {
+        match &self.command {
+            Some(command) => command,
+            None if self.print_index => &Command::Ls,
+            None => &Command::Run,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_is_well_formed() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn no_subcommand_means_run() {
+        let cli = Cli::parse_from(["vlt", "-p", "prod"]);
+        assert!(matches!(cli.action(), Command::Run));
+        assert_eq!(cli.profile.as_deref(), Some("prod"));
+    }
+
+    #[test]
+    fn print_index_is_ls() {
+        let cli = Cli::parse_from(["vlt", "--print-index"]);
+        assert!(matches!(cli.action(), Command::Ls));
+    }
+
+    #[test]
+    fn global_options_follow_the_subcommand() {
+        let cli = Cli::parse_from(["vlt", "ls", "-p", "dev", "--path", "secret/a/"]);
+        assert!(matches!(cli.action(), Command::Ls));
+        assert_eq!(cli.profile.as_deref(), Some("dev"));
+        assert_eq!(cli.path, ["secret/a/"]);
+    }
+}

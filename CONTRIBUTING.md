@@ -19,7 +19,7 @@ mise run check
 ```sh
 mise run fake-vault                       # TUI on the `dev` profile (root token)
 mise run fake-vault -- -p restricted      # start on the ACL-limited token
-mise run fake-vault -- --print-index      # any vlt arguments after --
+mise run fake-vault -- ls                 # any vlt arguments after --
 ```
 
 This starts an in-memory `vault server -dev` (port `$VLT_FAKE_PORT`, default 18200), seeds about 490 nested secrets with `scripts/seed-dev.sh`, and runs a debug build with two profiles:

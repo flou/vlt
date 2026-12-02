@@ -12,7 +12,7 @@ vlt is a fast, read-only TUI for HashiCorp Vault KV v2 (Rust 2024, ratatui + cro
 
 ## Layout
 
-- `src/main.rs`: CLI (clap), terminal setup, event loop; executes `Effect`s.
+- `src/cli.rs`: clap definitions. `src/main.rs`: runs the subcommands, terminal setup, event loop; executes `Effect`s.
 - `src/app.rs`: state machine. `update` is pure: no I/O, it returns `Effect`s (`Send(Command)`, `Copy`, …). Keep it that way; it is what makes the app testable without a terminal.
 - `src/worker.rs`: owns the `VaultClient`, runs `Command`s off the UI task, replies with `AppEvent`s.
 - `src/vault/`: HTTP client and errors. `src/index/`: path index and the breadth-first crawler (mount roots plus ACL-derived starting points).

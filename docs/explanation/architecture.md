@@ -40,7 +40,8 @@ Replies come back asynchronously, so a reply may arrive after you have moved on.
 
 | Path | Responsibility |
 |---|---|
-| `src/main.rs` | CLI (clap), terminal setup, event loop, effect execution, `--print-index` |
+| `src/cli.rs` | Command-line options and subcommands (clap) |
+| `src/main.rs` | Runs the subcommands, terminal setup, event loop, effect execution |
 | `src/app.rs` | State machine: modes (search, browse, detail), focus, palette, log panel, preview timing |
 | `src/worker.rs` | Owns the client; runs commands off the UI task |
 | `src/vault/client.rs` | HTTP client: `GET`/`LIST` only, error classification, request stats |

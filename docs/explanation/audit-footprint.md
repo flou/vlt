@@ -20,10 +20,10 @@ It is still a request, so vlt waits until the cursor has rested on a secret for 
 
 ## Crawls are LISTs
 
-A crawl sends `LIST <mount>/metadata/<dir>` for each directory, plus the two discovery requests (`sys/internal/ui/mounts`, `sys/internal/ui/resultant-acl`). Listing returns key names only. A crawl runs at start, every `refresh_secs` and on `^R`. Its size is proportional to the number of directories, not secrets, and `--print-index` reports it:
+A crawl sends `LIST <mount>/metadata/<dir>` for each directory, plus the two discovery requests (`sys/internal/ui/mounts`, `sys/internal/ui/resultant-acl`). Listing returns key names only. A crawl runs at start, every `refresh_secs` and on `^R`. Its size is proportional to the number of directories, not secrets, and `vlt ls` reports it:
 
 ```
-$ vlt --print-index > /dev/null
+$ vlt ls > /dev/null
 crawling 2 seed(s) in 2 mount(s)…
 491 secrets, 0 unlisted dirs, 156 requests in 14.63ms
 ```

@@ -13,6 +13,7 @@ use crossterm::{execute, queue};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use vlt::cli::{Cli, Command as Cmd};
 
 use vlt::app::{Action, App, Effect, Viewport};
 use vlt::clipboard::Clipboard;
@@ -22,31 +23,6 @@ use vlt::logging::{self, LogHandle};
 use vlt::vault::RequestStats;
 use vlt::worker::{self, AppEvent, Command};
 use vlt::{cache, ui};
-
-/// Fast, read-only TUI for HashiCorp Vault KV v2.
-#[derive(Parser)]
-#[command(version)]
-struct Cli {
-    /// Profile name from the config file.
-    #[arg(short, long)]
-    profile: Option<String>,
-    /// Vault address, overriding profiles and VAULT_ADDR.
-    #[arg(long)]
-    addr: Option<String>,
-    /// Config file (default: ~/.config/vlt/config.toml).
-    #[arg(long)]
-    config: Option<PathBuf>,
-    /// Confine the session to this `mount/dir` subtree: only it is crawled,
-    /// searched, browsed and read. Repeat for several subtrees.
-    #[arg(long, value_name = "MOUNT/DIR")]
-    path: Vec<String>,
-    /// Crawl, print every indexed path to stdout and exit (timing on stderr).
-    #[arg(long)]
-    print_index: bool,
-    /// Ignore the on-disk index cache at startup.
-    #[arg(long)]
-    no_cache: bool,
-}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -58,13 +34,17 @@ async fn main() -> anyhow::Result<()> {
         cli.addr.as_deref(),
     )?;
     config.confine(&cli.path)?;
-    if cli.print_index {
-        return print_index(&config).await;
+    match cli.action() {
+        Cmd::Ls => print_index(&config).await,
+        Cmd::Run => tui(config, cli.no_cache, &log).await,
     }
+}
+
+async fn tui(config: Config, no_cache: bool, log: &LogHandle) -> anyhow::Result<()> {
     let mut terminal = ratatui::init();
     // Bracketed paste: a paste arrives whole, so it can't trigger single-key commands.
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
-    let result = run(&mut terminal, config, cli.no_cache, &log).await;
+    let result = run(&mut terminal, config, no_cache, log).await;
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result

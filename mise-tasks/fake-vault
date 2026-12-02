@@ -9,7 +9,7 @@
 #
 #   mise run fake-vault                    # the TUI, `dev` profile
 #   mise run fake-vault -- -p restricted   # start on the restricted profile
-#   mise run fake-vault -- --print-index   # any vlt arguments
+#   mise run fake-vault -- ls   # any vlt arguments
 
 set -Eeuo pipefail
 
