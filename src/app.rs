@@ -282,8 +282,19 @@ impl App {
         cached: Option<Index>,
         offline: bool,
     ) -> (Self, Vec<Effect>) {
-        // Offline only skips the crawl when there is an index to show instead.
-        let crawl_now = !(offline && cached.is_some());
+        // A saved index younger than the refresh interval is as good as a fresh
+        // crawl, so starting vlt often does not re-list the whole Vault each time.
+        // Offline skips the crawl whenever there is an index to show instead.
+        let cached_age = cached
+            .as_ref()
+            .and_then(|index| index.indexed_at)
+            .and_then(|t| SystemTime::now().duration_since(t).ok());
+        let crawl_now = match cached_age {
+            _ if cached.is_none() => true,
+            _ if offline => false,
+            Some(age) => age >= refresh_every,
+            None => true,
+        };
         let mut app = Self {
             profiles,
             active_profile,
@@ -334,6 +345,10 @@ impl App {
         ];
         if crawl_now {
             effects.extend(app.start_crawl(false));
+        } else if let Some(age) = cached_age {
+            // Count the refresh interval from when the saved index was built,
+            // so the background crawl comes when that index goes stale.
+            app.last_crawl = Instant::now().checked_sub(age).or(Some(Instant::now()));
         }
         (app, effects)
     }
@@ -1525,6 +1540,52 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Send(Command::Crawl)))
         );
+    }
+
+    fn starts_crawling(effects: &[Effect]) -> bool {
+        effects
+            .iter()
+            .any(|e| matches!(e, Effect::Send(Command::Crawl)))
+    }
+
+    #[test]
+    fn a_fresh_saved_index_skips_the_startup_crawl() {
+        let mut index = sample_index();
+        index.indexed_at = Some(SystemTime::now() - Duration::from_secs(600));
+        let (mut app, effects) = App::new(
+            vec!["p".into()],
+            0,
+            "a".into(),
+            Duration::from_secs(3600),
+            Some(index),
+            false,
+        );
+        assert!(!starts_crawling(&effects));
+        assert_eq!(app.crawl, CrawlState::Idle);
+        app.token = TokenState::Valid {
+            name: "me".into(),
+            expires_at: None,
+        };
+        // Not due yet: the interval runs from when the index was built…
+        assert!(!starts_crawling(&app.update(Action::Tick)));
+        // …and once it has elapsed, the background crawl comes.
+        app.last_crawl = Instant::now().checked_sub(Duration::from_secs(3600));
+        assert!(starts_crawling(&app.update(Action::Tick)));
+    }
+
+    #[test]
+    fn a_stale_saved_index_is_crawled_at_startup() {
+        let mut index = sample_index();
+        index.indexed_at = Some(SystemTime::now() - Duration::from_secs(7200));
+        let (_, effects) = App::new(
+            vec!["p".into()],
+            0,
+            "a".into(),
+            Duration::from_secs(3600),
+            Some(index),
+            false,
+        );
+        assert!(starts_crawling(&effects));
     }
 
     #[test]

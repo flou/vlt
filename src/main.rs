@@ -233,21 +233,7 @@ impl Runtime<'_> {
             .as_deref()
             .filter(|_| self.cache.read)
             .and_then(|dir| cache::load(dir, &profile.cache_name(), &profile.addr));
-        match &cached {
-            Some(index) if self.cache.offline => tracing::info!(
-                "index cache: {} secrets, used as is (--offline)",
-                index.entries.len()
-            ),
-            Some(index) => tracing::info!(
-                "index cache: {} secrets, shown until the crawl finishes",
-                index.entries.len()
-            ),
-            None if self.cache.offline => {
-                tracing::info!("index cache: none for this profile, crawling despite --offline");
-            }
-            None if self.cache.read => tracing::info!("index cache: none for this profile"),
-            None => tracing::info!("index cache: ignored (--no-cache)"),
-        }
+        let cached_secrets = cached.as_ref().map(|index| index.entries.len());
         let (mut app, effects) = App::new(
             self.config
                 .profiles
@@ -260,6 +246,25 @@ impl Runtime<'_> {
             cached,
             self.cache.offline,
         );
+        let crawling = effects
+            .iter()
+            .any(|e| matches!(e, Effect::Send(Command::Crawl)));
+        match cached_secrets {
+            Some(n) if self.cache.offline => {
+                tracing::info!("index cache: {n} secrets, used as is (--offline)");
+            }
+            Some(n) if crawling => {
+                tracing::info!("index cache: {n} secrets, stale: shown until the crawl finishes");
+            }
+            Some(n) => tracing::info!(
+                "index cache: {n} secrets, younger than refresh_secs: no crawl until it goes stale"
+            ),
+            None if self.cache.offline => {
+                tracing::info!("index cache: none for this profile, crawling despite --offline");
+            }
+            None if self.cache.read => tracing::info!("index cache: none for this profile"),
+            None => tracing::info!("index cache: ignored (--no-cache)"),
+        }
         app.keymap = self.config.keymap.clone();
         app.namespace = profile.namespace.clone();
         app.accent = profile.color;
