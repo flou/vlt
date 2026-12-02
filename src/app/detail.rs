@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use secrecy::{ExposeSecret, SecretString};
 
+use super::cursor::scrolled;
 use super::{App, Cursor, Effect, Mode, TokenState};
 use crate::index::SecretEntry;
 use crate::keymap::Action as KeyAction;
@@ -173,15 +174,7 @@ impl App {
             let page = height.max(1);
             let max = lines.saturating_sub(page);
             let scroll = &mut detail.doc_scroll;
-            *scroll = match action {
-                KeyAction::Up => scroll.saturating_sub(1),
-                KeyAction::Down => (*scroll + 1).min(max),
-                KeyAction::PageUp => scroll.saturating_sub(page),
-                KeyAction::PageDown => (*scroll + page).min(max),
-                KeyAction::Top => 0,
-                KeyAction::Bottom => max,
-                _ => *scroll,
-            };
+            *scroll = scrolled(action, *scroll, page, max).unwrap_or(*scroll);
         } else if detail.table.movement(action, len, height) {
             return Vec::new();
         }

@@ -3,7 +3,8 @@
 use crossterm::event::KeyEvent;
 
 use super::App;
-use crate::keymap::{Action as KeyAction, Context};
+use super::cursor::scrolled;
+use crate::keymap::Context;
 
 /// The log panel's scroll position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,18 +22,14 @@ impl App {
         };
         let page = self.viewport.help_height.max(1);
         let max = self.viewport.help_lines.saturating_sub(page);
-        *scroll = match self.keymap.action_for(Context::Picker, key) {
-            Some(KeyAction::Up) => scroll.saturating_sub(1),
-            Some(KeyAction::Down) => (*scroll + 1).min(max),
-            Some(KeyAction::PageUp) => scroll.saturating_sub(page),
-            Some(KeyAction::PageDown) => (*scroll + page).min(max),
-            Some(KeyAction::Top) => 0,
-            Some(KeyAction::Bottom) => max,
-            _ => {
-                self.help = None;
-                return;
-            }
-        };
+        let moved = self
+            .keymap
+            .action_for(Context::Picker, key)
+            .and_then(|action| scrolled(action, *scroll, page, max));
+        match moved {
+            Some(to) => *scroll = to,
+            None => self.help = None,
+        }
     }
 
     pub(super) fn open_log(&mut self) {
@@ -55,22 +52,19 @@ impl App {
         } else {
             panel.scroll.min(max)
         };
-        let scroll = match self.keymap.action_for(Context::Picker, key) {
-            Some(KeyAction::Up) => at.saturating_sub(1),
-            Some(KeyAction::Down) => (at + 1).min(max),
-            Some(KeyAction::PageUp) => at.saturating_sub(page),
-            Some(KeyAction::PageDown) => (at + page).min(max),
-            Some(KeyAction::Top) => 0,
-            Some(KeyAction::Bottom) => max,
-            _ => {
-                self.log_panel = None;
-                return;
+        let moved = self
+            .keymap
+            .action_for(Context::Picker, key)
+            .and_then(|action| scrolled(action, at, page, max));
+        match moved {
+            Some(scroll) => {
+                *panel = LogPanel {
+                    scroll,
+                    follow: scroll == max,
+                };
             }
-        };
-        *panel = LogPanel {
-            scroll,
-            follow: scroll == max,
-        };
+            None => self.log_panel = None,
+        }
     }
 }
 

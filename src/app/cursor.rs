@@ -79,3 +79,37 @@ pub fn scroll_to_keep(scroll: usize, cursor: usize, rows: usize, viewport: usize
     }
     scroll.min(last_start)
 }
+
+/// The first visible line of a scrolled view after a movement `action`, or `None` when
+/// `action` is not a movement. `at` is where the view starts now, `page` how many lines
+/// it shows and `max` the last line it may start at; paging and stepping down stop there.
+pub(super) fn scrolled(action: KeyAction, at: usize, page: usize, max: usize) -> Option<usize> {
+    Some(match action {
+        KeyAction::Up => at.saturating_sub(1),
+        KeyAction::Down => (at + 1).min(max),
+        KeyAction::PageUp => at.saturating_sub(page),
+        KeyAction::PageDown => (at + page).min(max),
+        KeyAction::Top => 0,
+        KeyAction::Bottom => max,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scrolled_clamps_to_the_ends_and_ignores_other_actions() {
+        // Ten lines of which four show: the view may start at 0..=6.
+        let (page, max) = (4, 6);
+        assert_eq!(scrolled(KeyAction::Up, 0, page, max), Some(0));
+        assert_eq!(scrolled(KeyAction::Down, 6, page, max), Some(6));
+        assert_eq!(scrolled(KeyAction::Down, 2, page, max), Some(3));
+        assert_eq!(scrolled(KeyAction::PageUp, 2, page, max), Some(0));
+        assert_eq!(scrolled(KeyAction::PageDown, 5, page, max), Some(6));
+        assert_eq!(scrolled(KeyAction::Top, 5, page, max), Some(0));
+        assert_eq!(scrolled(KeyAction::Bottom, 1, page, max), Some(6));
+        assert_eq!(scrolled(KeyAction::Quit, 3, page, max), None);
+    }
+}
