@@ -1,8 +1,10 @@
 //! Profiles and settings: `~/.config/vlt/config.toml`, falling back to `VAULT_ADDR`.
 //!
 //! ```toml
-//! refresh_secs = 14400         # background re-index interval
+//! refresh_secs = 14400         # re-crawl when the index is older than this
 //! clipboard_clear_secs = 30    # 0 disables auto-clear
+//! concurrency = 6              # LISTs in flight during a crawl (1-32)
+//! max_requests_per_sec = 20    # crawl rate cap; 0 removes it
 //! default_profile = "staging"
 //!
 //! [[profile]]
@@ -13,7 +15,7 @@
 //! # token_file = "~/.vault-token-staging"
 //! # color = "red"                  # accent colour: a name or "#rrggbb"
 //! # web_ui = "legacy"              # web UI links; unset, asked of the server
-//! # refresh_secs = 600             # the top-level settings above can be
+//! # refresh_secs = 600             # the four top-level settings above can be
 //! #                                # overridden per profile
 //!
 //! [keys.list]                  # remap keys, see docs/keys.md
