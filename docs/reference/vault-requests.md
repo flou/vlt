@@ -24,6 +24,7 @@ vlt sends only `GET` and `LIST` requests, all under `/v1/`, with the headers `X-
 | Preview (`v`) | one metadata `GET` per secret the cursor rests on; repeated visits use the copy already fetched until the next `^R` |
 | Opening a secret | one data `GET` |
 | Copying a path, command or URL | none |
+| `vlt check` | `lookup-self`, then `mounts` and `resultant-acl` unless the profile has `roots`; no `LIST` |
 
 Press `L` to see these counts per endpoint for the current profile.
 

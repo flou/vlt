@@ -1,6 +1,6 @@
 # Troubleshoot
 
-Find the message you see, then follow the fix.
+Start with `vlt check` (add `-p <profile>` for another server): it shows the config file, the profile, where the token comes from, whether Vault accepts it and which mounts it sees, and stops at the first problem. Then find the message you see below and follow the fix.
 
 ## vlt won't start
 

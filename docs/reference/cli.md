@@ -26,11 +26,28 @@ The options apply to every command and can come before or after it (`vlt -p prod
 |---|---|
 | `run` | Open the TUI (the default). |
 | `ls` | Crawl once, print every indexed path (`mount/path`) to stdout, report the request count and timing on stderr, and exit. Doesn't open the TUI or use the cached index. `--print-index` is an older spelling of it. |
+| `check` | Check the starting profile without opening the TUI: config, token, access to Vault. See [below](#vlt-check). |
 | `init-config [--force]` | Write a commented example config to the `--config` path, else `$XDG_CONFIG_HOME/vlt/config.toml`, else `~/.config/vlt/config.toml`. An existing file is an error unless `--force`. Needs no Vault address. |
+
+### `vlt check`
+
+Prints one line per step and stops at the first that fails:
+
+1. `config`: the config file read, or `none`.
+2. `profile`: the starting profile, its address and namespace.
+3. `token`: where the token came from (`token_file`, `VAULT_TOKEN`, the token helper or `~/.vault-token`; see [Token lookup](configuration.md#token-lookup)). The token itself is never printed.
+4. `account`: the token's display name and remaining TTL, from `lookup-self`.
+5. `mounts` and `crawl`: the KV v2 mounts the token sees and the number of starting points of a crawl; or, for a profile with `roots`, those roots.
+
+It sends no `LIST` and reads no secret: see [Vault requests](vault-requests.md#how-often).
 
 ## Exit status
 
-`0` on success. Non-zero, with a message on stderr, when the config can't be loaded or a command fails.
+| Code | Meaning |
+|---|---|
+| `0` | Success. |
+| `1` | Failure, with a message on stderr; for `check`, Vault unreachable or a refused request. |
+| `2` | `check` only: the config can't be loaded, there is no token, or Vault rejects it. |
 
 ## Examples
 
@@ -40,4 +57,5 @@ vlt -p prod                           # a named profile
 vlt --addr https://vault.example      # a server with or without a profile
 vlt --path secrets/apps/dev/          # search one subtree only
 vlt ls | grep payments                # use the index in scripts
+vlt -p prod check                     # why doesn't prod work?
 ```

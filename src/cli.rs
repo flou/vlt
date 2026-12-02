@@ -38,6 +38,8 @@ pub enum Command {
     Run,
     /// Crawl, print every indexed path to stdout and exit (timing on stderr).
     Ls,
+    /// Check the profile's config, token and access to Vault, without the TUI.
+    Check,
     /// Write a commented example config to the config file path.
     InitConfig {
         /// Overwrite an existing file.
@@ -86,6 +88,12 @@ mod tests {
         assert!(matches!(cli.action(), Command::Ls));
         assert_eq!(cli.profile.as_deref(), Some("dev"));
         assert_eq!(cli.path, ["secret/a/"]);
+    }
+
+    #[test]
+    fn check_parses() {
+        let cli = Cli::parse_from(["vlt", "check", "-p", "dev"]);
+        assert!(matches!(cli.action(), Command::Check));
     }
 
     #[test]

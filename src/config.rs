@@ -97,6 +97,8 @@ pub struct FileConfig {
 
 #[derive(Debug, Clone)]
 pub struct Config {
+    /// The file the settings came from; `None` when there was none.
+    pub file: Option<PathBuf>,
     pub profiles: Vec<Profile>,
     pub active: usize,
     pub keymap: Keymap,
@@ -188,21 +190,25 @@ impl Config {
     ) -> anyhow::Result<Self> {
         let explicit = path.is_some();
         let path = path.map(Path::to_path_buf).or_else(Self::default_path);
-        let file = match path {
+        let (file, used) = match path {
             Some(p) if p.exists() => {
                 let text = std::fs::read_to_string(&p)
                     .with_context(|| format!("reading {}", p.display()))?;
-                toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?
+                let file =
+                    toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?;
+                (file, Some(p))
             }
             Some(p) if explicit => bail!("config file {} does not exist", p.display()),
-            _ => FileConfig::default(),
+            _ => (FileConfig::default(), None),
         };
-        resolve(
+        let mut config = resolve(
             file,
             cli_profile,
             cli_addr,
             std::env::var("VAULT_ADDR").ok(),
-        )
+        )?;
+        config.file = used;
+        Ok(config)
     }
 }
 
@@ -268,6 +274,7 @@ pub fn resolve(
     };
     let keymap = keymap::resolve(&file.keys).context("in the [keys] tables")?;
     Ok(Config {
+        file: None,
         keymap,
         profiles,
         active,
@@ -289,21 +296,68 @@ pub fn resolve(
 ///    server);
 /// 4. without a helper, `~/.vault-token` (written by `vault login`).
 pub fn load_token(profile: &Profile) -> Option<SecretString> {
+    find_token(profile).token
+}
+
+/// Where a profile's token comes from, for `vlt check`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenSource {
+    TokenFile(PathBuf),
+    Env,
+    Helper(PathBuf),
+    VaultTokenFile(PathBuf),
+    /// No home directory, so neither the Vault CLI config nor `~/.vault-token`.
+    Nowhere,
+}
+
+impl std::fmt::Display for TokenSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TokenFile(p) => write!(f, "token_file {}", p.display()),
+            Self::Env => f.write_str("VAULT_TOKEN"),
+            Self::Helper(p) => write!(f, "token helper {}", p.display()),
+            Self::VaultTokenFile(p) => write!(f, "{}", p.display()),
+            Self::Nowhere => f.write_str("nowhere (no home directory)"),
+        }
+    }
+}
+
+/// The token lookup's outcome: the source that decided, and its token if it
+/// had one. A source that is configured but empty (a `token_file` that does
+/// not exist, a helper that fails) still decides: later sources are not tried.
+#[derive(Debug)]
+pub struct FoundToken {
+    pub source: TokenSource,
+    pub token: Option<SecretString>,
+}
+
+/// [`load_token`], telling where it looked.
+pub fn find_token(profile: &Profile) -> FoundToken {
     let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
-    let token = if let Some(file) = &profile.token_file {
-        read_token(&expand_home(file, home.as_deref()))
+    let (source, token) = if let Some(file) = &profile.token_file {
+        let path = expand_home(file, home.as_deref());
+        let token = read_token(&path);
+        (TokenSource::TokenFile(path), token)
     } else if let Some(t) = env_token(
         profile,
         std::env::var("VAULT_TOKEN").ok(),
         std::env::var("VAULT_ADDR").ok(),
     ) {
-        Some(t)
+        (TokenSource::Env, Some(t))
     } else if let Some(helper) = token_helper(home.as_deref()) {
-        run_helper(&helper, profile)
+        let token = run_helper(&helper, profile);
+        (TokenSource::Helper(helper), token)
+    } else if let Some(home) = home {
+        let path = home.join(".vault-token");
+        let token = read_token(&path);
+        (TokenSource::VaultTokenFile(path), token)
     } else {
-        home.and_then(|h| read_token(&h.join(".vault-token")))
+        (TokenSource::Nowhere, None)
     };
-    token.map(SecretString::from)
+    FoundToken {
+        source,
+        token: token.map(SecretString::from),
+    }
 }
 
 fn read_token(path: &Path) -> Option<String> {

@@ -4,7 +4,7 @@ mod log;
 mod overlay;
 mod preview;
 mod search;
-mod text;
+pub(crate) mod text;
 
 use std::cell::Cell;
 use std::time::{Instant, SystemTime};

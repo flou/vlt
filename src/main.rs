@@ -22,7 +22,7 @@ use vlt::index::crawler;
 use vlt::logging::{self, LogHandle};
 use vlt::vault::RequestStats;
 use vlt::worker::{self, AppEvent, Command};
-use vlt::{cache, ui};
+use vlt::{cache, check, ui};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -34,14 +34,28 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let log = logging::init(cache::default_dir().as_deref());
-    let mut config = Config::load(
+    let loaded = Config::load(
         cli.config.as_deref(),
         cli.profile.as_deref(),
         cli.addr.as_deref(),
-    )?;
-    config.confine(&cli.path)?;
+    )
+    .and_then(|mut config| config.confine(&cli.path).map(|()| config));
+    let config = match loaded {
+        Ok(config) => config,
+        // `check` gives a broken config the same status as a missing token.
+        Err(e) if matches!(cli.action(), Cmd::Check) => {
+            eprintln!("Error: {e:#}");
+            std::process::exit(check::Verdict::Unusable.exit_code());
+        }
+        Err(e) => return Err(e),
+    };
     match cli.action() {
         Cmd::Ls => print_index(&config).await,
+        Cmd::Check => {
+            let found = vlt::config::find_token(config.profile());
+            let verdict = check::run(&config, found, &mut std::io::stdout()).await?;
+            std::process::exit(verdict.exit_code());
+        }
         Cmd::Run => tui(config, cli.no_cache, &log).await,
         Cmd::InitConfig { .. } => unreachable!("handled above"),
     }

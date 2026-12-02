@@ -2,6 +2,7 @@
 
 pub mod app;
 pub mod cache;
+pub mod check;
 pub mod cli;
 pub mod clipboard;
 pub mod config;
