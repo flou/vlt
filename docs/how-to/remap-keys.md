@@ -51,4 +51,4 @@ Once vlt starts, press `?`: the help popup shows the keys in effect, your change
 
 ## What you can't remap
 
-Inside a text field (the search query, the palette filter, the `:` prompt), printable keys are text, and `backspace`, `ctrl-u`, `ctrl-w`, `esc` and `enter` keep their editing meaning.
+Inside a text field (the search query, the palette filter, the `:` prompt), printable keys are text, and the line-editing keys keep their editing meaning: the arrows, `home`, `end`, `backspace`, `delete`, `ctrl-a`, `ctrl-e`, `ctrl-b`, `ctrl-f`, `ctrl-h`, `ctrl-u`, `ctrl-w`, `alt-b`, `alt-f`, `alt-d`, `esc` and `enter`. A binding on one of those still works outside text fields. The full list is in [keys.md](../keys.md#text-entry).

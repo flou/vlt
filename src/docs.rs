@@ -36,9 +36,13 @@ pub fn keys_page() -> String {
          `ctrl-…`, `f1`) apply. They are not remappable:\n\n\
          | key | does |\n\
          |-----|------|\n\
-         | `backspace` | delete a character |\n\
-         | `ctrl-u` | clear (in the query this wins over `page_up`) |\n\
-         | `ctrl-w` | delete a word |\n\
+         | `left` `right` `ctrl-b` `ctrl-f` | move the caret a character |\n\
+         | `alt-b` `alt-f` `ctrl-left` `ctrl-right` | move the caret a word |\n\
+         | `ctrl-a` `home` / `ctrl-e` `end` | caret to the start / end (in the query and palette these win over `top` and `bottom`) |\n\
+         | `backspace` `ctrl-h` / `delete` | delete the character before / after the caret |\n\
+         | `ctrl-w` `alt-backspace` | delete back to the previous space or `/` |\n\
+         | `alt-d` | delete the next word |\n\
+         | `ctrl-u` | clear (this wins over `page_up`) |\n\
          | `esc` | query: give the keys to the results, keeping the query (`/` comes back); prompt: cancel |\n\
          | `enter` | query: open the selected secret; prompt: go |\n\n\
          vlt starts in the query. Opening a secret from it leaves you on the results, so \

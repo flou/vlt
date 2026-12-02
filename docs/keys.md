@@ -21,9 +21,13 @@ The search query, the palette filter and the `:` prompt are text fields: printab
 
 | key | does |
 |-----|------|
-| `backspace` | delete a character |
-| `ctrl-u` | clear (in the query this wins over `page_up`) |
-| `ctrl-w` | delete a word |
+| `left` `right` `ctrl-b` `ctrl-f` | move the caret a character |
+| `alt-b` `alt-f` `ctrl-left` `ctrl-right` | move the caret a word |
+| `ctrl-a` `home` / `ctrl-e` `end` | caret to the start / end (in the query and palette these win over `top` and `bottom`) |
+| `backspace` `ctrl-h` / `delete` | delete the character before / after the caret |
+| `ctrl-w` `alt-backspace` | delete back to the previous space or `/` |
+| `alt-d` | delete the next word |
+| `ctrl-u` | clear (this wins over `page_up`) |
 | `esc` | query: give the keys to the results, keeping the query (`/` comes back); prompt: cancel |
 | `enter` | query: open the selected secret; prompt: go |
 
