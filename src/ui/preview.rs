@@ -100,12 +100,7 @@ fn content(app: &App) -> Vec<Line<'static>> {
         ));
         return lines;
     }
-    let below = app
-        .index
-        .entries
-        .iter()
-        .filter(|e| e.mount == mount && e.path.starts_with(&dir))
-        .count();
+    let below = app.index.below(&mount, &dir).len();
     let kind = if app.browse.mount.is_none() {
         "mount"
     } else {

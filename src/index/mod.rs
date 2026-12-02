@@ -166,6 +166,18 @@ impl Index {
         before != self.entries.len()
     }
 
+    /// The entries of `mount` whose path starts with `prefix`. Entries are sorted
+    /// by (mount, path) and the paths sharing a prefix are contiguous, so two
+    /// binary searches find the range instead of scanning every entry.
+    pub fn below(&self, mount: &str, prefix: &str) -> &[SecretEntry] {
+        let lo = self
+            .entries
+            .partition_point(|e| (e.mount.as_str(), e.path.as_str()) < (mount, prefix));
+        let len =
+            self.entries[lo..].partition_point(|e| e.mount == mount && e.path.starts_with(prefix));
+        &self.entries[lo..lo + len]
+    }
+
     /// Immediate children of `dir` in `mount`; with `mount == None`, the mounts.
     pub fn children(&self, mount: Option<&str>, dir: &str) -> Vec<Node> {
         let Some(mount) = mount else {
@@ -179,7 +191,7 @@ impl Index {
                 .collect();
         };
         let mut nodes = BTreeSet::new();
-        for entry in self.entries.iter().filter(|e| e.mount == mount) {
+        for entry in self.below(mount, dir) {
             if let Some(rest) = entry.path.strip_prefix(dir) {
                 match rest.split_once('/') {
                     Some((d, _)) => nodes.insert(Node {
@@ -360,5 +372,145 @@ mod tests {
                 name: "root-secret".into()
             }
         );
+    }
+
+    /// The linear scans the range lookups replace, kept as the reference.
+    fn below_linear(index: &Index, mount: &str, prefix: &str) -> Vec<SecretEntry> {
+        index
+            .entries
+            .iter()
+            .filter(|e| e.mount == mount && e.path.starts_with(prefix))
+            .cloned()
+            .collect()
+    }
+
+    fn children_linear(index: &Index, mount: &str, dir: &str) -> Vec<Node> {
+        let mut nodes = BTreeSet::new();
+        for entry in index.entries.iter().filter(|e| e.mount == mount) {
+            if let Some(rest) = entry.path.strip_prefix(dir) {
+                match rest.split_once('/') {
+                    Some((d, _)) => nodes.insert(Node {
+                        kind: NodeKind::Dir,
+                        name: d.to_owned(),
+                    }),
+                    None => nodes.insert(Node {
+                        kind: NodeKind::Secret,
+                        name: rest.to_owned(),
+                    }),
+                };
+            }
+        }
+        for unlisted in index.unlisted.iter().filter(|u| u.mount == mount) {
+            let Some(name) = unlisted
+                .dir
+                .strip_prefix(dir)
+                .and_then(|r| r.strip_suffix('/'))
+            else {
+                continue;
+            };
+            let is_dir = nodes.contains(&Node {
+                kind: NodeKind::Dir,
+                name: name.to_owned(),
+            });
+            if !name.is_empty() && !name.contains('/') && !is_dir {
+                nodes.insert(Node {
+                    kind: NodeKind::Unlisted,
+                    name: name.to_owned(),
+                });
+            }
+        }
+        nodes.into_iter().collect()
+    }
+
+    fn varied_index() -> Index {
+        let mut entries = Vec::new();
+        for mount in ["kv", "kv2", "secrets", "secrets-old"] {
+            for path in [
+                "a",
+                "a/b/one",
+                "a/b/two",
+                "a/bb/x",
+                "a/top",
+                "ab/y",
+                "b/c/d/e",
+                "z",
+                "app",
+                "app/dev/x",
+                "app/prod/x",
+                "app-old/x",
+            ] {
+                entries.push(entry(mount, path));
+            }
+        }
+        entries.sort();
+        Index {
+            mounts: vec![
+                "kv".into(),
+                "kv2".into(),
+                "secrets".into(),
+                "secrets-old".into(),
+            ],
+            entries,
+            unlisted: vec![
+                DirRef {
+                    mount: "kv".into(),
+                    dir: "locked/".into(),
+                },
+                DirRef {
+                    mount: "kv".into(),
+                    dir: "a/locked/".into(),
+                },
+                DirRef {
+                    mount: "secrets".into(),
+                    dir: "a/b/".into(),
+                },
+            ],
+            indexed_at: None,
+        }
+    }
+
+    const MOUNTS: [&str; 6] = ["kv", "kv2", "secrets", "secrets-old", "nope", ""];
+    const PREFIXES: [&str; 15] = [
+        "", "a", "a/", "a/b/", "a/bb/", "a/b", "ab/", "app", "app/", "app/dev/", "b/c/", "z", "z/",
+        "zz", "locked/",
+    ];
+
+    #[test]
+    fn below_matches_the_linear_scan() {
+        let index = varied_index();
+        for mount in MOUNTS {
+            for prefix in PREFIXES {
+                assert_eq!(
+                    index.below(mount, prefix),
+                    below_linear(&index, mount, prefix),
+                    "{mount} {prefix:?}"
+                );
+            }
+        }
+        assert!(Index::default().below("kv", "").is_empty());
+    }
+
+    #[test]
+    fn children_match_the_linear_scan() {
+        let index = varied_index();
+        for mount in MOUNTS {
+            for prefix in PREFIXES {
+                assert_eq!(
+                    index.children(Some(mount), prefix),
+                    children_linear(&index, mount, prefix),
+                    "{mount} {prefix:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn remove_drops_only_the_entry_and_keeps_order() {
+        let mut index = index();
+        assert!(!index.remove(&entry("secrets", "missing")));
+        assert!(index.remove(&entry("secrets", "a/b/two")));
+        assert!(!index.remove(&entry("secrets", "a/b/two")));
+        let paths: Vec<_> = index.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["a/b/one", "a/top", "root-secret"]);
     }
 }

@@ -33,9 +33,7 @@ impl Known for Index {
     }
 
     fn is_dir(&self, mount: &str, dir: &str) -> bool {
-        self.entries
-            .iter()
-            .any(|e| e.mount == mount && e.path.starts_with(dir))
+        !self.below(mount, dir).is_empty()
             || self
                 .unlisted
                 .iter()
