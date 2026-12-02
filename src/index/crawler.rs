@@ -179,6 +179,19 @@ pub async fn discover(client: &VaultClient) -> Result<Plan, VaultError> {
     Ok(Plan { mounts, seeds })
 }
 
+/// Byte offset of the first path segment that is exactly `+`, Vault's
+/// single-segment wildcard.
+fn wildcard_segment_start(path: &str) -> Option<usize> {
+    let mut start = 0;
+    for segment in path.split('/') {
+        if segment == "+" {
+            return Some(start);
+        }
+        start += segment.len() + 1;
+    }
+    None
+}
+
 /// Extract `LIST`-able KV v2 metadata directories from a resultant ACL.
 pub fn seeds_from_acl(acl: &Value, mounts: &[String]) -> Vec<DirRef> {
     if acl["root"] == true {
@@ -210,7 +223,8 @@ pub fn seeds_from_acl(acl: &Value, mounts: &[String]) -> Vec<DirRef> {
             };
             let rest = rest.trim_end_matches('*');
             // Cut at the first `+` wildcard segment; what precedes is a prefix.
-            let (rest, is_prefix) = match rest.find('+') {
+            // `+` only matches a whole segment, so `a+b` is an ordinary name.
+            let (rest, is_prefix) = match wildcard_segment_start(rest) {
                 Some(pos) => (&rest[..pos], true),
                 None => (rest, is_glob),
             };
@@ -429,6 +443,29 @@ mod tests {
                 dir("secrets", "apps/"),
                 dir("secrets", "apps/prod/"),
                 dir("secrets", "team/app/"),
+            ]
+        );
+    }
+
+    #[test]
+    fn plus_inside_a_segment_is_not_a_wildcard() {
+        let acl = json!({
+            "root": false,
+            "exact_paths": {
+                "secrets/metadata/apps/a+b/": {"capabilities": ["list"]}
+            },
+            "glob_paths": {
+                "secrets/metadata/apps/c+d/*": {"capabilities": ["list"]},
+                "secrets/metadata/apps/e+f/+/x/*": {"capabilities": ["list"]}
+            }
+        });
+        let seeds = seeds_from_acl(&acl, &["secrets".into()]);
+        assert_eq!(
+            seeds,
+            [
+                dir("secrets", "apps/a+b/"),
+                dir("secrets", "apps/c+d/"),
+                dir("secrets", "apps/e+f/"),
             ]
         );
     }
