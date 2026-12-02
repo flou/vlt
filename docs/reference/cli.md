@@ -28,6 +28,7 @@ The options apply to every command and can come before or after it (`vlt -p prod
 | `ls` | Crawl once, print every indexed path (`mount/path`) to stdout, report the request count and timing on stderr, and exit. Doesn't open the TUI or use the cached index. `--print-index` is an older spelling of it. |
 | `check` | Check the starting profile without opening the TUI: config, token, access to Vault. See [below](#vlt-check). |
 | `keys` | Print every action with its keys, per context, as `[keys.*]` tables to copy into the config, with your remapping applied. Needs no Vault address. |
+| `completions <SHELL>` | Print the completion script for `bash`, `elvish`, `fish`, `powershell` or `zsh`, e.g. `vlt completions zsh > ~/.zfunc/_vlt`. |
 | `init-config [--force]` | Write a commented example config to the `--config` path, else `$XDG_CONFIG_HOME/vlt/config.toml`, else `~/.config/vlt/config.toml`. An existing file is an error unless `--force`. Needs no Vault address. |
 
 ### `vlt check`

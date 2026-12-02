@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use crossterm::event::{
     DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
 };
@@ -38,6 +38,10 @@ async fn main() -> anyhow::Result<()> {
             print!("{}", config::load_keymap(cli.config.as_deref())?.listing());
             return Ok(());
         }
+        Cmd::Completions { shell } => {
+            clap_complete::generate(*shell, &mut Cli::command(), "vlt", &mut std::io::stdout());
+            return Ok(());
+        }
         Cmd::Run | Cmd::Ls | Cmd::Check => {}
     }
     let log = logging::init(cache::default_dir().as_deref());
@@ -64,7 +68,7 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(verdict.exit_code());
         }
         Cmd::Run => tui(config, cli.no_cache, &log).await,
-        Cmd::InitConfig { .. } | Cmd::Keys => Ok(()),
+        Cmd::InitConfig { .. } | Cmd::Keys | Cmd::Completions { .. } => Ok(()),
     }
 }
 

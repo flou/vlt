@@ -42,6 +42,11 @@ pub enum Command {
     Check,
     /// Print every action and its keys, remapping applied, as `[keys.*]` config.
     Keys,
+    /// Print shell completions.
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Write a commented example config to the config file path.
     InitConfig {
         /// Overwrite an existing file.
@@ -102,6 +107,17 @@ mod tests {
     fn keys_parses() {
         let cli = Cli::parse_from(["vlt", "keys"]);
         assert!(matches!(cli.action(), Command::Keys));
+    }
+
+    #[test]
+    fn completions_parse() {
+        let cli = Cli::parse_from(["vlt", "completions", "zsh"]);
+        assert!(matches!(
+            cli.action(),
+            Command::Completions {
+                shell: clap_complete::Shell::Zsh
+            }
+        ));
     }
 
     #[test]
