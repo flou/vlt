@@ -25,7 +25,7 @@ Open the secret, move to the field, and press `c`. You don't need to reveal it f
 
 On an open secret:
 
-- `E` copies every field as `KEY=value` lines, ready for a `.env` file or `export`.
+- `E` copies every field as `KEY=value` lines, ready for a `.env` file or `export`. Values are shell-quoted. Only fields whose name is a valid shell variable name (letters, digits and `_`, not starting with a digit) are copied: a name such as `my-key`, or one an attacker crafted to run a command when the copy is sourced, is left out, and the status line lists what was skipped. If no name is valid, nothing is copied.
 - `J` shows the secret as JSON, `Y` as YAML. Press `c` there to copy the whole document with its real values. Press `J` or `Y` again to return to the fields.
 
 Values in the JSON and YAML views stay masked on screen until you press `a`. The copy always holds the real values.
