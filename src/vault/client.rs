@@ -169,7 +169,12 @@ impl VaultClient {
         self.stats.total()
     }
 
-    fn url(&self, path: &str) -> Url {
+    /// The request URL for `path`, refused when a segment is `.`, `..` or holds a
+    /// control character (see [`super::valid_segment`]).
+    fn url(&self, path: &str) -> Result<Url, VaultError> {
+        if !super::valid_path(path) {
+            return Err(VaultError::InvalidPath(path.to_owned()));
+        }
         let mut url = self.base.clone();
         {
             let mut segments = url
@@ -180,7 +185,7 @@ impl VaultClient {
                 segments.push(segment);
             }
         }
-        url
+        Ok(url)
     }
 
     async fn request(
@@ -189,9 +194,11 @@ impl VaultClient {
         endpoint: Endpoint,
         path: &str,
     ) -> Result<Value, VaultError> {
+        // Refused before it counts as a request: nothing is sent.
+        let url = self.url(path).inspect_err(|e| tracing::debug!("{e}"))?;
         let _in_flight = self.stats.start(endpoint);
         let started = Instant::now();
-        let result = self.send(verb, path).await;
+        let result = self.send(verb, url).await;
         let ms = started.elapsed().as_millis() as u64;
         // Paths and statuses only: a response body may hold secret values.
         match &result {
@@ -204,10 +211,10 @@ impl VaultClient {
         result
     }
 
-    async fn send(&self, verb: Verb, path: &str) -> Result<Value, VaultError> {
+    async fn send(&self, verb: Verb, url: Url) -> Result<Value, VaultError> {
         let mut req = self
             .http
-            .request(verb.method(), self.url(path))
+            .request(verb.method(), url)
             .header("X-Vault-Token", self.token.expose_secret())
             .header("X-Vault-Request", "true");
         if let Some(ns) = &self.namespace {

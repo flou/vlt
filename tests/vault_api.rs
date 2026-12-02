@@ -436,3 +436,84 @@ async fn redirect_without_location_is_reported() {
     let err = client(&server).server_info().await.unwrap_err();
     assert!(matches!(err, VaultError::Redirected(_)), "{err:?}");
 }
+
+/// The url crate strips tab, CR and LF from a segment and then reads a leftover
+/// `..` as dot-dot, so `apps/dev/.\t./x` would climb out of `apps/dev/` and out of
+/// the `data/` prefix. Such paths must be refused before any request is built.
+#[tokio::test]
+async fn paths_with_control_chars_or_dot_segments_send_nothing() {
+    let server = MockServer::start().await;
+    let c = client(&server);
+    for bad in [
+        "apps/dev/.\t./x",
+        ".\t./b",
+        ".\r\n./b",
+        "a/../b",
+        "a/./b",
+        "a\u{7f}b",
+        "a\u{0}b",
+    ] {
+        assert!(
+            matches!(
+                c.read("secrets", bad).await,
+                Err(VaultError::InvalidPath(_))
+            ),
+            "read {bad:?}"
+        );
+        assert!(
+            matches!(
+                c.metadata("secrets", bad).await,
+                Err(VaultError::InvalidPath(_))
+            ),
+            "metadata {bad:?}"
+        );
+        assert!(
+            matches!(
+                c.list("secrets", &format!("{bad}/")).await,
+                Err(VaultError::InvalidPath(_))
+            ),
+            "list {bad:?}"
+        );
+    }
+    assert!(matches!(
+        c.read("sec\trets", "x").await,
+        Err(VaultError::InvalidPath(_))
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert_eq!(c.request_count(), 0);
+}
+
+/// A listed key with control characters or a dot name is skipped, never followed.
+#[tokio::test]
+async fn crawl_skips_keys_with_control_chars() {
+    let server = MockServer::start().await;
+    list(
+        &server,
+        "/v1/secrets/metadata/apps",
+        &[".\t./", "a\tb", "..", "ok", "sub/"],
+    )
+    .await;
+    list(&server, "/v1/secrets/metadata/apps/sub", &["leaf"]).await;
+    let c = client(&server);
+    let plan = Plan {
+        mounts: vec!["secrets".into()],
+        seeds: vec![DirRef {
+            mount: "secrets".into(),
+            dir: "apps/".into(),
+        }],
+    };
+    let index = crawler::crawl(Arc::clone(&c), plan, Limits::concurrency(2), |_| {})
+        .await
+        .unwrap();
+    let paths: Vec<&str> = index.entries.iter().map(|e| e.path.as_str()).collect();
+    assert_eq!(paths, ["apps/ok", "apps/sub/leaf"]);
+    assert!(index.unlisted.is_empty());
+    let urls: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r.url.path().to_owned())
+        .collect();
+    assert_eq!(urls.len(), 2, "{urls:?}");
+}

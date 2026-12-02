@@ -42,3 +42,5 @@ Press `L` to see these counts per endpoint for the current profile.
 | connection failure | `vault unreachable` | stops the crawl |
 | 3xx redirect | `vault redirected to <origin>` | stops the crawl; vlt never follows redirects |
 | anything else | `vault returned <status>: <message>` | |
+
+vlt refuses, without sending anything, a path with a `.` or `..` segment or a control character (a tab or newline, say, from a `%09` in a pasted link): such a request would reach a different path than the one shown. It shows `invalid path`, and the crawler skips listed keys like that.

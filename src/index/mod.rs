@@ -61,10 +61,12 @@ impl Scope {
     }
 
     /// Whether `path` (a secret, or a directory ending with `/`) in `mount` lies
-    /// inside a root. `.` and `..` segments are refused outright: the HTTP client
-    /// would resolve them and climb out of the prefix that was checked here.
+    /// inside a root. A path with a `.` or `..` segment or a control character is
+    /// refused outright: a prefix check cannot tell where it really leads (the url
+    /// crate drops tabs and newlines, then reads `.\t.` as `..`). The HTTP client
+    /// refuses such paths too; this keeps the scope check honest on its own.
     pub fn contains(&self, mount: &str, path: &str) -> bool {
-        if path.split('/').any(|s| s == "." || s == "..") {
+        if !crate::vault::valid_segment(mount) || !crate::vault::valid_path(path) {
             return false;
         }
         self.roots
@@ -198,6 +200,9 @@ mod tests {
         assert!(!scope.contains("kv", "apps/dev/app"));
         assert!(!scope.contains("secrets", "apps/dev/../prod/app"));
         assert!(!scope.contains("secrets", "apps/dev/./app"));
+        assert!(!scope.contains("secrets", "apps/dev/.\t./x"));
+        assert!(!scope.contains("secrets", "apps/dev/.\r\n./x"));
+        assert!(!scope.contains("secrets", "apps/dev/a\nb"));
         assert!(scope.is_root("secrets", "apps/dev/"));
         assert!(!scope.is_root("secrets", "apps/dev/deep/"));
         assert_eq!(scope.label(), "secrets/apps/dev/");

@@ -164,11 +164,8 @@ impl Config {
         if paths.is_empty() {
             return Ok(());
         }
-        if let Some(bad) = paths
-            .iter()
-            .find(|p| p.split('/').any(|s| s == "." || s == ".."))
-        {
-            bail!("--path {bad}: `.` and `..` segments are not allowed");
+        if let Some(bad) = paths.iter().find(|p| !crate::vault::valid_path(p)) {
+            bail!("--path {bad:?}: `.` and `..` segments and control characters are not allowed");
         }
         let plan = crawler::plan_from_roots(paths);
         let scope = Scope::new(plan.seeds).context("--path needs a `mount/dir` path")?;
@@ -592,6 +589,8 @@ mod tests {
         assert_eq!(c.profiles[0].scope, None);
 
         assert!(c.confine(&["secrets/a/../b".into()]).is_err());
+        assert!(c.confine(&["secrets/a/.\t./b".into()]).is_err());
+        assert!(c.confine(&["secrets/a\nb/".into()]).is_err());
         assert!(c.confine(&["/".into()]).is_err());
     }
 

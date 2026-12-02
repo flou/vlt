@@ -24,6 +24,10 @@ pub enum VaultError {
     /// Refused by vlt itself, before any request: the path is outside `--path`.
     #[error("outside --path {0}")]
     OutOfScope(String),
+    /// Refused by vlt itself, before any request: a segment is `.` or `..` or holds
+    /// a control character, which would make the request go to another path.
+    #[error("invalid path {0:?}: `.`, `..` and control characters are not allowed")]
+    InvalidPath(String),
 }
 
 impl VaultError {

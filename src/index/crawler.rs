@@ -203,6 +203,13 @@ pub async fn crawl(
         match result {
             Ok(keys) => {
                 for key in keys {
+                    if !crate::vault::valid_segment(key.strip_suffix('/').unwrap_or(&key)) {
+                        tracing::debug!(
+                            dir = %dir.full_path(),
+                            "skipped key {key:?}: `.`, `..` or control characters"
+                        );
+                        continue;
+                    }
                     let path = format!("{}{}", dir.dir, key);
                     if key.ends_with('/') {
                         pending.push_back(DirRef {

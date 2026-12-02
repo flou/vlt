@@ -44,7 +44,19 @@ impl Known for Index {
 }
 
 /// Parse `input`; `None` when it does not look like a Vault path at all.
+/// Paths with a `.` or `..` segment or a control character (a `%09` in a pasted
+/// link, say) are not targets: the HTTP client would refuse them anyway.
 pub fn parse(input: &str, known: &impl Known) -> Option<Target> {
+    parse_any(input, known).filter(|t| {
+        let (mount, path) = match t {
+            Target::Secret(e) => (&e.mount, &e.path),
+            Target::Dir { mount, dir } => (mount, dir),
+        };
+        crate::vault::valid_path(mount) && crate::vault::valid_path(path)
+    })
+}
+
+fn parse_any(input: &str, known: &impl Known) -> Option<Target> {
     let input = input
         .trim()
         .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
@@ -386,5 +398,27 @@ mod tests {
             parse("https://v.example/ui/vault/secrets/secrets/kv/list", &k),
             dir("secrets", "")
         );
+    }
+
+    #[test]
+    fn control_chars_and_dot_segments_are_not_targets() {
+        let k = idx();
+        let ui = "https://vault.example.com/ui/vault/secrets";
+        assert_eq!(
+            parse(&format!("{ui}/secrets/kv/app%2F.%09.%2Fx/details"), &k),
+            None
+        );
+        assert_eq!(
+            parse(&format!("{ui}/secrets/kv/app%2F%09x/details"), &k),
+            None
+        );
+        assert_eq!(
+            parse(&format!("{ui}/secrets/kv/app%2F..%2Fx/details"), &k),
+            None
+        );
+        assert_eq!(parse(&format!("{ui}/sec%0Arets/kv/x/details"), &k), None);
+        assert_eq!(parse(&format!("{ui}/secrets/kv/list/a%09/"), &k), None);
+        assert_eq!(parse("secrets/app/../x", &k), None);
+        assert_eq!(parse("secrets/app/\u{7f}x", &k), None);
     }
 }

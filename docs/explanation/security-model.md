@@ -8,6 +8,8 @@ vlt only reads. The HTTP client has exactly two verbs, `GET` and `LIST`, as an e
 
 This matters more than it looks. A TUI encourages fast keystrokes, and a misplaced key in a tool that can write might delete a secret or overwrite a version. With vlt, the worst a wrong key can do is show or copy something. Your token's policy is the real limit on what you can do. vlt simply never uses the write half of it.
 
+A request also goes only where it says. The URL library vlt uses drops tabs and newlines from a path segment and then reads what is left, `.\t.` becoming `..`, as a step up. So vlt refuses any path with a `.` or `..` segment or a control character before building a request, `--path` and the `:` prompt reject such paths, and the crawler skips listed keys like that. Otherwise a crafted key name or a pasted link with `%09` in it could read outside `--path`, or turn a metadata read into a data read.
+
 ## Values stay in memory
 
 Secret values are held as `SecretString` (from the `secrecy` crate) from the moment they leave the HTTP response. That type zeroes its memory when dropped and prints as `[REDACTED]` if anyone formats it for debugging, so a value can't slip into a log line by accident. The code exposes the plain text only where it is needed: to draw a revealed field, or to put it on the clipboard.
