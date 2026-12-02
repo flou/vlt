@@ -63,7 +63,14 @@ impl App {
         index.entries.extend(entries);
         index.entries.sort_unstable();
         index.entries.dedup();
+        // A cursor still on the first row has not been moved by the user. Following
+        // its secret would carry it down the list as entries that sort earlier
+        // arrive, so keep it on the top row instead.
+        let at_top = matches!(self.search_state.selected(), None | Some(0));
         self.reindex_paths();
+        if at_top && !self.hits.is_empty() {
+            self.search_state.select(Some(0));
+        }
     }
 
     pub(super) fn finish_crawl(&mut self, ok: bool) {
@@ -471,6 +478,17 @@ mod tests {
         // Entries that sort before and after the selected one arrive.
         app.update(batch(&["aaa/api", "prd/payments/stripe/api", "zzz/api"]));
         assert_eq!(selected_path(&app), Some(chosen));
+    }
+
+    #[test]
+    fn a_cursor_on_the_top_row_stays_there_as_batches_merge() {
+        let mut app = first_crawl_app();
+        app.update(batch(&["stg/payments/stripe/api"]));
+        assert_eq!(app.search_state.selected(), Some(0));
+        // Entries that sort before the first one arrive: the cursor must not follow it.
+        app.update(batch(&["aaa/api", "bbb/api"]));
+        assert_eq!(app.search_state.selected(), Some(0));
+        assert_eq!(selected_path(&app).as_deref(), Some("secrets/aaa/api"));
     }
 
     #[test]
