@@ -55,6 +55,17 @@ fn breadcrumb(app: &App, width: usize) -> Vec<Span<'static>> {
     spans
 }
 
+/// How many secrets are under the directory (or mount) `name` of the listing shown.
+fn below(app: &App, name: &str) -> usize {
+    match &app.browse.mount {
+        None => app.index.below(name, "").len(),
+        Some(mount) => app
+            .index
+            .below(mount, &format!("{}{name}/", app.browse.dir))
+            .len(),
+    }
+}
+
 /// Draws the breadcrumb and the listing; returns the rows the listing has.
 pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     let [crumb, list] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(area);
@@ -86,10 +97,19 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
         .iter()
         .map(|node| {
             let line = match node.kind {
-                NodeKind::Dir => Line::from(vec![
-                    Span::styled("▸ ", dir_style),
-                    Span::styled(format!("{}/", node.name), dir_style),
-                ]),
+                NodeKind::Dir => {
+                    // The secrets below, dimmed at the right edge (past the 2-column cursor).
+                    let count = below(app, &node.name).to_string();
+                    let name = format!("{}/", node.name);
+                    let pad = (list.width as usize)
+                        .saturating_sub(2 + 2 + name.chars().count() + count.chars().count() + 1);
+                    Line::from(vec![
+                        Span::styled("▸ ", dir_style),
+                        Span::styled(name, dir_style),
+                        Span::raw(" ".repeat(pad)),
+                        Span::styled(count, DIM),
+                    ])
+                }
                 NodeKind::Unlisted => Line::from(vec![
                     Span::styled("⊘ ", Style::new().fg(Color::Red)),
                     Span::styled(format!("{}/", node.name), DIM),

@@ -494,6 +494,31 @@ mod tests {
     }
 
     #[test]
+    fn browser_directory_rows_show_how_many_secrets_are_below() {
+        use crate::index::SecretEntry;
+        let mut app = app();
+        app.mode = Mode::Browse;
+        app.index = std::sync::Arc::new(Index {
+            mounts: vec!["secret".into()],
+            entries: ["a/one", "a/two", "b/one"]
+                .map(|path| SecretEntry {
+                    mount: "secret".into(),
+                    path: path.into(),
+                })
+                .into(),
+            ..Index::default()
+        });
+        app.browse.mount = Some("secret".into());
+        app.browse.nodes = app.index.children(Some("secret"), "");
+        app.browse.state.select(Some(0));
+        let buf = render(&app);
+        let rows: Vec<String> = (0..20).map(|y| row(&buf, y)).collect();
+        let find = |name: &str| rows.iter().find(|r| r.contains(name)).expect(name);
+        assert!(find("▸ a/").ends_with('2'), "{rows:#?}");
+        assert!(find("▸ b/").ends_with('1'), "{rows:#?}");
+    }
+
+    #[test]
     fn browse_draws_the_right_window_deep_in_a_long_list() {
         let mut app = app();
         app.mode = Mode::Browse;
