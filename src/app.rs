@@ -653,30 +653,46 @@ impl App {
         self.install_index(index);
     }
 
+    /// Rebuild the search and browse listings after the index changed, keeping
+    /// the selected secret (or node) rather than the selected row.
     fn reindex_paths(&mut self) {
+        // The hits index into `paths`, not into the (already changed) index,
+        // so read the selection from `paths` before replacing it.
+        let keep_hit = self
+            .search_state
+            .selected()
+            .and_then(|i| self.hits.get(i))
+            .and_then(|h| self.paths.get(h.idx))
+            .cloned();
+        let keep_node = self.selected_node().cloned();
         self.paths = self.index.full_paths();
-        self.run_search(true);
-        let keep = self.selected_node().map(|n| n.name.clone());
-        self.refresh_browse(keep.as_deref());
+        self.run_search(keep_hit.as_deref());
+        self.refresh_browse(keep_node.as_ref());
     }
 
-    fn run_search(&mut self, keep_selection: bool) {
-        let previous = keep_selection
-            .then(|| self.selected_hit_entry().map(SecretEntry::full_path))
-            .flatten();
+    /// Re-run the query. With `keep`, select that path's hit, or stay on the
+    /// same row when it is gone; without it, select the top hit.
+    fn run_search(&mut self, keep: Option<&str>) {
+        let row = self.search_state.selected().unwrap_or(0);
         self.hits = self.searcher.search(self.query.value(), &self.paths);
-        let pos = previous
-            .and_then(|p| self.hits.iter().position(|h| self.paths[h.idx] == p))
-            .unwrap_or(0);
+        let pos = match keep {
+            None => 0,
+            Some(path) => self
+                .hits
+                .iter()
+                .position(|h| self.paths[h.idx] == path)
+                .unwrap_or(row),
+        };
+        let len = self.hits.len();
         self.search_state
-            .select((!self.hits.is_empty()).then_some(pos));
+            .select((len > 0).then(|| pos.min(len - 1)));
     }
 
-    fn refresh_browse(&mut self, select: Option<&str>) {
+    fn refresh_browse(&mut self, select: Option<&Node>) {
         self.browse.nodes = self
             .index
             .children(self.browse.mount.as_deref(), &self.browse.dir);
-        let pos = select.and_then(|name| self.browse.nodes.iter().position(|n| n.name == name));
+        let pos = select.and_then(|node| self.browse.nodes.iter().position(|n| n == node));
         let pos = pos.unwrap_or_else(|| self.browse.state.selected().unwrap_or(0));
         let len = self.browse.nodes.len();
         self.browse
@@ -717,7 +733,10 @@ impl App {
         self.browse.mount = Some(entry.mount.clone());
         self.browse.dir = entry.parent_dir().to_owned();
         self.mode = Mode::Browse;
-        self.refresh_browse(Some(entry.name()));
+        self.refresh_browse(Some(&Node {
+            kind: NodeKind::Secret,
+            name: entry.name().to_owned(),
+        }));
     }
 
     fn browse_open(&mut self) -> Vec<Effect> {
@@ -772,7 +791,10 @@ impl App {
             };
             name
         };
-        self.refresh_browse(Some(&came_from));
+        self.refresh_browse(Some(&Node {
+            kind: NodeKind::Dir,
+            name: came_from,
+        }));
     }
 
     /// What the view points at for copying or opening: a secret, else the selected
@@ -912,7 +934,7 @@ impl App {
             // The popups have nothing to paste into.
         } else if self.mode == Mode::Search && self.focus == Focus::Query {
             input::insert(&mut self.query, &text);
-            self.run_search(false);
+            self.run_search(None);
         } else {
             self.prompt = Some(Input::from(text.trim()));
         }
@@ -979,7 +1001,7 @@ impl App {
     fn on_query_key(&mut self, key: KeyEvent) -> Vec<Effect> {
         match input::edit(&mut self.query, key) {
             Edit::Changed => {
-                self.run_search(false);
+                self.run_search(None);
                 return Vec::new();
             }
             Edit::Kept => return Vec::new(),
@@ -1039,7 +1061,7 @@ impl App {
             (KeyAction::Back, false) => {
                 if !self.query.value().is_empty() {
                     self.query.reset();
-                    self.run_search(false);
+                    self.run_search(None);
                 }
             }
             (other, _) => return self.on_global_action(other),
@@ -2147,6 +2169,128 @@ mod tests {
         assert!(matches!(effects.as_slice(), [Effect::SaveCache]));
         assert_eq!(app.current_entry().unwrap(), selected);
         assert_eq!(app.flash.as_ref().unwrap().text, "Index updated: +1 −1");
+    }
+
+    /// Searches "api" and selects the second hit, `stg/payments/stripe/api`.
+    fn app_with_stg_api_selected() -> App {
+        let mut app = app();
+        type_str(&mut app, "api");
+        app.update(key(KeyCode::Down));
+        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
+        app
+    }
+
+    fn finish_crawl_with(app: &mut App, index: Index) {
+        app.crawl = CrawlState::Running(Progress::default());
+        app.update(Action::Event(AppEvent::CrawlDone(Ok(index))));
+    }
+
+    #[test]
+    fn reindex_keeps_selection_when_an_entry_is_added_before_it() {
+        let mut app = app_with_stg_api_selected();
+        let mut index = sample_index();
+        index.entries.insert(0, entry("aaa/new/api"));
+        finish_crawl_with(&mut app, index);
+        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
+    }
+
+    #[test]
+    fn reindex_keeps_selection_when_an_entry_is_removed_before_it() {
+        let mut app = app();
+        type_str(&mut app, "stripe");
+        app.update(key(KeyCode::Down));
+        app.update(key(KeyCode::Down));
+        let selected = app.current_entry().unwrap();
+        let mut index = sample_index();
+        let first = app.index.entries[app.hits[0].idx].clone();
+        index.entries.retain(|e| *e != first);
+        finish_crawl_with(&mut app, index);
+        assert_eq!(app.current_entry(), Some(selected));
+    }
+
+    #[test]
+    fn reindex_stays_on_the_same_row_when_the_selected_secret_is_removed() {
+        let mut app = app();
+        type_str(&mut app, "stripe");
+        app.update(key(KeyCode::Down));
+        let mut index = sample_index();
+        let selected = app.current_entry().unwrap();
+        index.entries.retain(|e| *e != selected);
+        finish_crawl_with(&mut app, index);
+        assert_eq!(app.search_state.selected(), Some(1));
+        let now = app.current_entry().unwrap();
+        assert_ne!(now, selected);
+        assert!(app.index.entries.contains(&now));
+    }
+
+    #[test]
+    fn query_edits_still_reset_the_selection_to_the_top() {
+        let mut app = app_with_stg_api_selected();
+        type_str(&mut app, "x");
+        app.update(key(KeyCode::Backspace));
+        assert_eq!(app.search_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn adding_an_unindexed_secret_keeps_the_search_selection() {
+        let mut app = app_with_stg_api_selected();
+        let generation = read_generation(&app.go("secrets/aaa/new/api"));
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: entry("aaa/new/api"),
+            result: Ok(secret(&[("k", "v")])),
+        }));
+        assert!(app.index.entries.contains(&entry("aaa/new/api")));
+        assert_eq!(
+            app.selected_hit_entry(),
+            Some(&entry("stg/payments/stripe/api"))
+        );
+    }
+
+    #[test]
+    fn removing_a_missing_secret_keeps_the_search_selection() {
+        let mut app = app();
+        type_str(&mut app, "stripe");
+        // The webhook is entry 1; once entry 0 goes, entry 1 is another secret.
+        let target = entry("prd/payments/stripe/webhook");
+        while app.current_entry().as_ref() != Some(&target) {
+            app.update(key(KeyCode::Down));
+        }
+        let generation = read_generation(&app.go("secrets/prd/payments/stripe/api"));
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: entry("prd/payments/stripe/api"),
+            result: Err(VaultError::NotFound),
+        }));
+        assert_eq!(app.index.entries.len(), 2);
+        assert_eq!(app.selected_hit_entry(), Some(&target));
+    }
+
+    #[test]
+    fn reindex_keeps_the_browse_selection() {
+        let mut app = app();
+        app.browse_to(&entry("stg/payments/stripe/api"));
+        let mut index = sample_index();
+        index.entries.push(entry("stg/payments/stripe/aaa"));
+        index.entries.sort();
+        finish_crawl_with(&mut app, index);
+        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
+    }
+
+    #[test]
+    fn reindex_tells_a_directory_from_a_secret_of_the_same_name() {
+        let mut app = app();
+        let mut index = sample_index();
+        index.entries.push(entry("stg/payments/stripe/api/old"));
+        index.entries.sort();
+        finish_crawl_with(&mut app, index);
+        app.browse_to(&entry("stg/payments/stripe/api"));
+        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
+        let mut index = app.index.clone();
+        index.entries.push(entry("stg/payments/stripe/aaa"));
+        index.entries.sort();
+        finish_crawl_with(&mut app, index);
+        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
     }
 
     #[test]
