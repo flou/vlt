@@ -16,6 +16,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
 use crate::app::{App, CrawlState, Focus, Mode, TokenState, Viewport};
+use crate::input::Input;
 use crate::keymap::{Action, Context};
 use crate::share::Format;
 
@@ -207,24 +208,20 @@ fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
     split_row(f, area, left, Line::from(Span::styled(hint, DIM)));
 }
 
-/// The `:` prompt, in place of the footer; long input shows its end.
-fn draw_prompt(f: &mut Frame, area: Rect, prompt: &str) {
-    let hint = "⏎ go · esc cancel ";
-    let room = (area.width as usize).saturating_sub(3 + hint.chars().count() + 2);
-    let count = prompt.chars().count();
-    let shown: String = if count > room {
-        let tail: String = prompt.chars().skip(count + 1 - room.max(1)).collect();
-        format!("…{tail}")
-    } else {
-        prompt.to_owned()
-    };
-    let left = Line::from(vec![
-        Span::styled(" : ", Style::new().fg(accent())),
-        Span::raw(shown.clone()),
-    ]);
-    split_row(f, area, left, Line::from(Span::styled(hint, DIM)));
-    let x = area.x + 3 + shown.chars().count() as u16;
-    f.set_cursor_position((x.min(area.right().saturating_sub(1)), area.y));
+/// The `:` prompt, in place of the footer; long input scrolls with the caret.
+fn draw_prompt(f: &mut Frame, area: Rect, prompt: &Input) {
+    let hint = Line::from(Span::styled("⏎ go · esc cancel ", DIM));
+    let [marker, field, _, hint_area] = Layout::horizontal([
+        Constraint::Length(3),
+        Constraint::Fill(1),
+        Constraint::Length(2),
+        Constraint::Length(hint.width() as u16),
+    ])
+    .areas(Rect { height: 1, ..area });
+    f.render_widget(Span::styled(" : ", Style::new().fg(accent())), marker);
+    f.render_widget(hint, hint_area);
+    let caret = text::field(f, field, prompt);
+    f.set_cursor_position(caret);
 }
 
 /// `(key, label)` pairs for the footer, most useful first, from the keymap in effect.

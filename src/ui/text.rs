@@ -1,9 +1,13 @@
 use std::time::Duration;
 
+use ratatui::Frame;
+use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
 
 use super::{DIM, match_style};
+use crate::input::Input;
 
 pub fn ago(d: Duration) -> String {
     match d.as_secs() {
@@ -23,6 +27,19 @@ pub fn duration(d: Duration) -> String {
         s @ 3600..86400 => format!("{}h{:02}m", s / 3600, (s % 3600) / 60),
         s => format!("{}d", s / 86400),
     }
+}
+
+/// Draws a one-line text field in `area`, scrolled sideways so the caret stays in
+/// view; returns where the terminal cursor goes.
+pub fn field(f: &mut Frame, area: Rect, input: &Input) -> (u16, u16) {
+    // Keep a column free past the text so the caret fits at the end.
+    let scroll = input.visual_scroll(usize::from(area.width.saturating_sub(1)));
+    f.render_widget(
+        Paragraph::new(input.value()).scroll((0, scroll as u16)),
+        area,
+    );
+    let x = area.x + (input.visual_cursor() - scroll) as u16;
+    (x.min(area.right().saturating_sub(1)), area.y)
 }
 
 /// A full path with the directory part dimmed, the leaf bold and matched

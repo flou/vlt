@@ -7,6 +7,7 @@ pub mod config;
 #[cfg(test)]
 mod docs;
 pub mod index;
+pub mod input;
 pub mod keymap;
 pub mod logging;
 pub mod search;

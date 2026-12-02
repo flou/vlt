@@ -11,7 +11,8 @@ use secrecy::{ExposeSecret, SecretString};
 
 use crate::index::crawler::Progress;
 use crate::index::{Index, Node, NodeKind, Scope, SecretEntry};
-use crate::keymap::{Action as KeyAction, Context, Key, Keymap};
+use crate::input::{self, Edit, Input};
+use crate::keymap::{Action as KeyAction, Context, Keymap};
 use crate::logging::LogBuffer;
 use crate::search::{Hit, Searcher};
 use crate::share::{self, Format};
@@ -202,7 +203,7 @@ pub struct PaletteItem {
 
 #[derive(Debug, Default)]
 pub struct Palette {
-    pub query: String,
+    pub query: Input,
     pub items: Vec<PaletteItem>,
     /// Indices into `items` matching `query`, best first.
     pub filtered: Vec<usize>,
@@ -225,7 +226,7 @@ pub struct App {
     /// Full paths, parallel to `index.entries`; the search haystack.
     pub paths: Vec<String>,
     searcher: Searcher,
-    pub query: String,
+    pub query: Input,
     pub hits: Vec<Hit>,
     pub search_state: Cursor,
     /// Whether keys edit the query or act on the results (search mode only).
@@ -244,7 +245,7 @@ pub struct App {
     /// The secret under the cursor and when its metadata is due.
     hover: Option<(SecretEntry, Instant)>,
     /// The `:` prompt's text, while it is open.
-    pub prompt: Option<String>,
+    pub prompt: Option<Input>,
     /// The help popup, scrolled by this many lines.
     pub help: Option<usize>,
     /// The log panel, while it is open.
@@ -287,7 +288,7 @@ impl App {
             index: Index::default(),
             paths: Vec::new(),
             searcher: Searcher::default(),
-            query: String::new(),
+            query: Input::default(),
             hits: Vec::new(),
             search_state: Cursor::default(),
             focus: Focus::Query,
@@ -607,7 +608,7 @@ impl App {
         let previous = keep_selection
             .then(|| self.selected_hit_entry().map(SecretEntry::full_path))
             .flatten();
-        self.hits = self.searcher.search(&self.query, &self.paths);
+        self.hits = self.searcher.search(self.query.value(), &self.paths);
         let pos = previous
             .and_then(|p| self.hits.iter().position(|h| self.paths[h.idx] == p))
             .unwrap_or(0);
@@ -819,7 +820,7 @@ impl App {
                 return effects;
             }
             KeyAction::CopyPath => return self.copy_path(),
-            KeyAction::Go => self.prompt = Some(String::new()),
+            KeyAction::Go => self.prompt = Some(Input::default()),
             KeyAction::CopyCommand => {
                 if let Some(target) = self.current_target() {
                     let cmd = share::command(&target, self.namespace.as_deref());
@@ -850,17 +851,18 @@ impl App {
     fn on_paste(&mut self, text: &str) -> Vec<Effect> {
         let text = text.replace(['\r', '\n'], " ");
         if let Some(prompt) = self.prompt.as_mut() {
-            prompt.push_str(&text);
+            input::insert(prompt, &text);
         } else if let Some(mut palette) = self.palette.take() {
-            palette.query.push_str(&text);
+            input::insert(&mut palette.query, &text);
             self.filter_palette(&mut palette);
             self.palette = Some(palette);
         } else if self.help.is_some() || self.log_panel.is_some() {
             // The popups have nothing to paste into.
         } else if self.mode == Mode::Search && self.focus == Focus::Query {
-            return self.edit_query(|q| q.push_str(&text));
+            input::insert(&mut self.query, &text);
+            self.run_search(false);
         } else {
-            self.prompt = Some(text.trim().to_owned());
+            self.prompt = Some(Input::from(text.trim()));
         }
         Vec::new()
     }
@@ -869,22 +871,16 @@ impl App {
         let Some(prompt) = self.prompt.as_mut() else {
             return Vec::new();
         };
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if input::edit(prompt, key) != Edit::Ignored {
+            return Vec::new();
+        }
         match key.code {
             KeyCode::Esc => self.prompt = None,
             KeyCode::Enter => {
-                let input = std::mem::take(prompt);
+                let input = prompt.value_and_reset();
                 self.prompt = None;
                 return self.go(&input);
             }
-            KeyCode::Char('u') if ctrl => prompt.clear(),
-            KeyCode::Char('w') if ctrl => {
-                let trimmed = prompt.trim_end();
-                let cut = trimmed.rfind([' ', '/']).map_or(0, |i| i + 1);
-                prompt.truncate(cut);
-            }
-            KeyCode::Char(c) if Key::from_event(key).is_text() => prompt.push(c),
-            KeyCode::Backspace => _ = prompt.pop(),
             _ => {}
         }
         Vec::new()
@@ -929,40 +925,22 @@ impl App {
     /// The search query has the focus: printable keys edit it, and only bindings on
     /// other keys (arrows, `enter`, `ctrl-…`) apply.
     fn on_query_key(&mut self, key: KeyEvent) -> Vec<Effect> {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        match key.code {
-            KeyCode::Char('u') if ctrl => return self.edit_query(|q| q.clear()),
-            KeyCode::Char('w') if ctrl => {
-                return self.edit_query(|q| {
-                    let trimmed = q.trim_end();
-                    let cut = trimmed.rfind([' ', '/']).map_or(0, |i| i + 1);
-                    q.truncate(cut);
-                });
-            }
-            KeyCode::Char(c) if Key::from_event(key).is_text() => {
-                return self.edit_query(|q| q.push(c));
-            }
-            KeyCode::Backspace => return self.edit_query(|q| _ = q.pop()),
-            KeyCode::Esc => {
-                self.focus = Focus::Results;
+        match input::edit(&mut self.query, key) {
+            Edit::Changed => {
+                self.run_search(false);
                 return Vec::new();
             }
-            // No caret to move in the query: don't let them open or leave.
-            KeyCode::Left | KeyCode::Right => return Vec::new(),
-            _ => {}
+            Edit::Kept => return Vec::new(),
+            Edit::Ignored => {}
+        }
+        if key.code == KeyCode::Esc {
+            self.focus = Focus::Results;
+            return Vec::new();
         }
         match self.keymap.action_in_text(Context::List, key) {
             Some(KeyAction::Parent | KeyAction::Back | KeyAction::Search) | None => Vec::new(),
             Some(action) => self.on_list_action(action),
         }
-    }
-
-    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) -> Vec<Effect> {
-        let mut query = std::mem::take(&mut self.query);
-        edit(&mut query);
-        self.query = query;
-        self.run_search(false);
-        Vec::new()
     }
 
     fn on_list_action(&mut self, action: KeyAction) -> Vec<Effect> {
@@ -1007,8 +985,9 @@ impl App {
                 }
             },
             (KeyAction::Back, false) => {
-                if !self.query.is_empty() {
-                    return self.edit_query(String::clear);
+                if !self.query.value().is_empty() {
+                    self.query.reset();
+                    self.run_search(false);
                 }
             }
             (other, _) => return self.on_global_action(other),
@@ -1253,7 +1232,7 @@ impl App {
         let labels: Vec<&str> = palette.items.iter().map(|i| i.label.as_str()).collect();
         palette.filtered = self
             .searcher
-            .search(&palette.query, &labels)
+            .search(palette.query.value(), &labels)
             .into_iter()
             .map(|h| h.idx)
             .collect();
@@ -1270,16 +1249,10 @@ impl App {
         };
         let height = self.viewport.picker_height;
         let len = palette.filtered.len();
-        match key.code {
-            KeyCode::Char(c) if Key::from_event(key).is_text() => {
-                palette.query.push(c);
-                self.filter_palette(&mut palette);
-            }
-            KeyCode::Backspace => {
-                palette.query.pop();
-                self.filter_palette(&mut palette);
-            }
-            _ => match self.keymap.action_in_text(Context::Picker, key) {
+        match input::edit(&mut palette.query, key) {
+            Edit::Changed => self.filter_palette(&mut palette),
+            Edit::Kept => {}
+            Edit::Ignored => match self.keymap.action_in_text(Context::Picker, key) {
                 Some(KeyAction::Cancel) => return Vec::new(),
                 Some(KeyAction::Select) => {
                     let cmd = palette
@@ -1313,7 +1286,7 @@ impl App {
             }
             PaletteCmd::CopyPath => return self.copy_path(),
             PaletteCmd::Refresh => return self.start_crawl(true),
-            PaletteCmd::Go => self.prompt = Some(String::new()),
+            PaletteCmd::Go => self.prompt = Some(Input::default()),
             PaletteCmd::Key(action) if self.mode == Mode::Detail => {
                 return self.on_detail_action(action);
             }
@@ -1654,14 +1627,62 @@ mod tests {
     }
 
     #[test]
-    fn home_and_end_jump_to_the_ends_of_the_search_list() {
+    fn home_and_end_move_the_caret_in_the_query_and_jump_in_the_results() {
         let mut app = app();
         type_str(&mut app, "stripe");
+        app.update(key(KeyCode::Home));
+        assert_eq!(app.query.cursor(), 0);
+        assert_eq!(app.search_state.selected(), Some(0), "the list stays put");
+        app.update(key(KeyCode::End));
+        assert_eq!(app.query.cursor(), 6);
+        app.update(key(KeyCode::Esc));
         app.update(key(KeyCode::End));
         assert_eq!(app.search_state.selected(), Some(2));
         app.update(key(KeyCode::Home));
         assert_eq!(app.search_state.selected(), Some(0));
-        assert_eq!(app.query, "stripe", "Home/End must not edit the query");
+        assert_eq!(app.query.value(), "stripe");
+    }
+
+    #[test]
+    fn the_query_edits_at_the_caret_and_searches_again() {
+        let mut app = app();
+        type_str(&mut app, "stipe");
+        for _ in 0..3 {
+            app.update(key(KeyCode::Left));
+        }
+        assert_eq!(
+            app.mode,
+            Mode::Search,
+            "left moves the caret, not to the parent"
+        );
+        type_str(&mut app, "r");
+        assert_eq!(app.query.value(), "stripe");
+        assert_eq!(app.hits.len(), 3, "the edit searched again");
+        app.update(ctrl('a'));
+        app.on_paste("kv ");
+        assert_eq!(app.query.value(), "kv stripe");
+        app.update(ctrl('e'));
+        app.update(ctrl('w'));
+        assert_eq!(app.query.value(), "kv ");
+    }
+
+    #[test]
+    fn prompt_and_palette_edit_at_the_caret() {
+        let mut app = app();
+        app.update(key(KeyCode::Esc));
+        app.update(key(KeyCode::Char(':')));
+        type_str(&mut app, "secret/db");
+        app.update(key(KeyCode::Left));
+        app.update(key(KeyCode::Left));
+        type_str(&mut app, "app/");
+        assert_eq!(app.prompt.as_ref().map(Input::value), Some("secret/app/db"));
+        app.update(key(KeyCode::Esc));
+
+        app.update(ctrl('p'));
+        type_str(&mut app, "xopen");
+        app.update(ctrl('a'));
+        app.update(key(KeyCode::Delete));
+        assert_eq!(app.palette.as_ref().map(|p| p.query.value()), Some("open"));
     }
 
     #[test]
@@ -1670,7 +1691,7 @@ mod tests {
         type_str(&mut app, "stripe");
         app.update(key(KeyCode::Esc));
         assert_eq!(app.focus, Focus::Results);
-        assert_eq!(app.query, "stripe", "esc keeps the query");
+        assert_eq!(app.query.value(), "stripe", "esc keeps the query");
         app.update(key(KeyCode::Char('G')));
         assert_eq!(app.search_state.selected(), Some(2));
         app.update(key(KeyCode::Char('g')));
@@ -1685,10 +1706,10 @@ mod tests {
         app.update(key(KeyCode::Char('/')));
         assert_eq!(app.focus, Focus::Query);
         type_str(&mut app, " api");
-        assert_eq!(app.query, "stripe api");
+        assert_eq!(app.query.value(), "stripe api");
         app.update(key(KeyCode::Esc));
         app.update(key(KeyCode::Esc));
-        assert_eq!(app.query, "", "esc on the results clears the query");
+        assert_eq!(app.query.value(), "", "esc on the results clears the query");
     }
 
     #[test]
@@ -1696,12 +1717,12 @@ mod tests {
         let mut app = app();
         type_str(&mut app, "stripe");
         app.update(ctrl('u'));
-        assert_eq!(app.query, "");
+        assert_eq!(app.query.value(), "");
         type_str(&mut app, "stripe");
         app.update(key(KeyCode::End));
         app.update(key(KeyCode::Esc));
         app.update(ctrl('u'));
-        assert_eq!(app.query, "stripe");
+        assert_eq!(app.query.value(), "stripe");
         assert_eq!(app.search_state.selected(), Some(0));
     }
 
@@ -1800,7 +1821,7 @@ mod tests {
         let mut app = app();
         app.update(key(KeyCode::Esc));
         app.update(key(KeyCode::Char(':')));
-        assert_eq!(app.prompt.as_deref(), Some(""));
+        assert_eq!(app.prompt.as_ref().map(Input::value), Some(""));
         type_str(&mut app, "secrets/stg/payments");
         app.update(key(KeyCode::Enter));
         assert_eq!(app.mode, Mode::Browse);
@@ -1810,7 +1831,7 @@ mod tests {
             "vault kv get -mount=secrets new/one\n".into(),
         ));
         assert_eq!(
-            app.prompt.as_deref(),
+            app.prompt.as_ref().map(Input::value),
             Some("vault kv get -mount=secrets new/one")
         );
         let generation = read_generation(&app.update(key(KeyCode::Enter)));
@@ -1832,7 +1853,7 @@ mod tests {
     fn paste_in_the_query_is_text() {
         let mut app = app();
         app.update(Action::Paste("stripe q".into()));
-        assert_eq!(app.query, "stripe q");
+        assert_eq!(app.query.value(), "stripe q");
         assert!(!app.should_quit);
         assert!(app.prompt.is_none());
     }

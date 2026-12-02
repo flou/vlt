@@ -32,15 +32,15 @@ pub fn palette(f: &mut Frame, area: Rect, app: &App) -> usize {
     let inner = block.inner(popup);
     f.render_widget(block, popup);
     let [input, list] = Layout::vertical([Constraint::Length(2), Constraint::Min(0)]).areas(inner);
-    let prompt = Line::from(vec![
-        Span::styled("› ", Style::new().fg(accent())),
-        Span::raw(palette.query.clone()),
-    ]);
     f.render_widget(
-        Paragraph::new(prompt).block(Block::new().borders(Borders::BOTTOM).border_style(DIM)),
+        Block::new().borders(Borders::BOTTOM).border_style(DIM),
         input,
     );
-    f.set_cursor_position((input.x + 2 + palette.query.chars().count() as u16, input.y));
+    let [marker, field] = Layout::horizontal([Constraint::Length(2), Constraint::Fill(1)])
+        .areas(Rect { height: 1, ..input });
+    f.render_widget(Span::styled("› ", Style::new().fg(accent())), marker);
+    let caret = super::text::field(f, field, &palette.query);
+    f.set_cursor_position(caret);
     let items: Vec<ListItem> = palette
         .filtered
         .iter()
@@ -68,7 +68,12 @@ const QUERY_KEYS: &[(&str, &str)] = &[
         "type",
         "fuzzy filter; fzf syntax: 'exact ^prefix suffix$ !not",
     ),
-    ("⌫ ^U ^W", "delete a character / clear / delete a word"),
+    ("← → ^B ^F", "move the caret; with alt or ctrl, by word"),
+    ("^A ^E home end", "caret to the start / end"),
+    (
+        "⌫ del ^W ^U",
+        "delete before / after the caret, a word, all",
+    ),
     (
         "esc",
         "leave the query: keys act on the results, / comes back",

@@ -17,20 +17,26 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     } else {
         DIM
     };
-    let prompt = Line::from(vec![
-        Span::styled(" › ", prompt_style),
-        Span::raw(app.query.clone()),
-    ]);
     let count = Line::from(Span::styled(
         format!("{}/{} ", app.hits.len(), app.paths.len()),
         DIM,
     ));
     let block = Block::new().borders(Borders::BOTTOM).border_style(DIM);
-    f.render_widget(Paragraph::new(prompt).block(block), input);
-    f.render_widget(Paragraph::new(count).alignment(Alignment::Right), input);
+    f.render_widget(block, input);
+    let row = Rect { height: 1, ..input };
+    f.render_widget(
+        Paragraph::new(count.clone()).alignment(Alignment::Right),
+        row,
+    );
+    let [marker, field] =
+        Layout::horizontal([Constraint::Length(3), Constraint::Fill(1)]).areas(Rect {
+            width: row.width.saturating_sub(count.width() as u16 + 1),
+            ..row
+        });
+    f.render_widget(Span::styled(" › ", prompt_style), marker);
+    let caret = text::field(f, field, &app.query);
     if editing && app.palette.is_none() && app.help.is_none() && app.prompt.is_none() {
-        let x = input.x + 3 + app.query.chars().count() as u16;
-        f.set_cursor_position((x.min(input.right().saturating_sub(1)), input.y));
+        f.set_cursor_position(caret);
     }
 
     let list = super::preview::split(f, list, app);
