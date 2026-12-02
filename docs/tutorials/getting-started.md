@@ -93,6 +93,6 @@ vlt finds the token where the `vault` CLI would. The first start lists every pat
 
 ## Next steps
 
-- Save your servers as profiles so `^P` switches between them: [Configure several Vault servers](../how-to/configure-profiles.md).
+- Save your servers as profiles so `^P` switches between them: `vlt init-config` writes a commented config to start from, and [Configure several Vault servers](../how-to/configure-profiles.md) explains it.
 - Learn every key: press `?` in vlt, or read the [key reference](../keys.md).
 - Understand what vlt sends to Vault: [Audit log footprint](../explanation/audit-footprint.md).

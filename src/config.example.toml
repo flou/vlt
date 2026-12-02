@@ -1,0 +1,51 @@
+# vlt configuration. Every key is optional unless marked required; unknown keys
+# are an error. Reference: docs/reference/configuration.md.
+
+# Seconds between background re-crawls of the index (minimum 30).
+# refresh_secs = 1800
+
+# Clear a copied value from the clipboard after this many seconds; 0 keeps it.
+# clipboard_clear_secs = 30
+
+# LIST requests in flight during a crawl (1 to 32).
+# concurrency = 6
+
+# Profile to start on when neither --profile nor --addr is given. Without it,
+# vlt picks the profile whose addr equals VAULT_ADDR, else the first one.
+# default_profile = "staging"
+
+# One [[profile]] per Vault server.
+[[profile]]
+name = "staging"                         # required: used by --profile and the palette
+addr = "https://vault.staging.example"   # required: the server address
+
+# Vault Enterprise namespace, sent as X-Vault-Namespace.
+# namespace = "team"
+
+# Crawl only these mount/dir subtrees instead of discovering mounts and ACL
+# starting points. Useful when the token cannot list mount roots.
+# roots = ["secrets/apps"]
+
+# Read the token from this file first. Without it vlt tries VAULT_TOKEN (only
+# when VAULT_ADDR is unset or names this server), the Vault CLI token_helper,
+# then ~/.vault-token.
+# token_file = "~/.vault-token-staging"
+
+# Accent colour, to tell servers apart: a name ("red", "light-blue") or "#rrggbb".
+# color = "green"
+
+# The three top-level settings can be overridden per profile.
+# refresh_secs = 600
+# clipboard_clear_secs = 10
+# concurrency = 4
+
+# [[profile]]
+# name = "prod"
+# addr = "https://vault.prod.example"
+# color = "red"
+
+# Remap keys per context: [keys.global], [keys.list], [keys.detail], [keys.picker].
+# Each entry replaces the action's default keys; [] unbinds it. `vlt keys` prints
+# the bindings in effect. Key reference: docs/keys.md.
+# [keys.list]
+# down = ["j", "ctrl-e"]

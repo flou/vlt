@@ -31,6 +31,9 @@ use crate::index::Scope;
 use crate::index::crawler;
 use crate::keymap::{self, Keymap, UserKeys};
 
+/// The commented config `vlt init-config` writes.
+pub const EXAMPLE: &str = include_str!("config.example.toml");
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Profile {
@@ -156,6 +159,28 @@ impl Config {
         Some(base.join("vlt").join("config.toml"))
     }
 
+    /// Writes the commented example config to `path` (else the default
+    /// location) and returns where it went. An existing file is kept unless
+    /// `force`.
+    pub fn write_example(path: Option<&Path>, force: bool) -> anyhow::Result<PathBuf> {
+        let path = path
+            .map(Path::to_path_buf)
+            .or_else(Self::default_path)
+            .context("no home directory: pass --config")?;
+        if path.exists() && !force {
+            bail!(
+                "{} already exists; pass --force to overwrite it",
+                path.display()
+            );
+        }
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("creating {}", parent.display()))?;
+        }
+        std::fs::write(&path, EXAMPLE).with_context(|| format!("writing {}", path.display()))?;
+        Ok(path)
+    }
+
     pub fn load(
         path: Option<&Path>,
         cli_profile: Option<&str>,
@@ -238,7 +263,7 @@ pub fn resolve(
         0
     } else {
         bail!(
-            "no Vault address: set VAULT_ADDR, pass --addr, or add a [[profile]] to ~/.config/vlt/config.toml"
+            "no Vault address: set VAULT_ADDR, pass --addr, or add a [[profile]] to ~/.config/vlt/config.toml (`vlt init-config` writes an example)"
         );
     };
     let keymap = keymap::resolve(&file.keys).context("in the [keys] tables")?;
@@ -592,6 +617,44 @@ mod tests {
         assert_eq!(got_b.as_deref(), Some("s.b-token"));
         assert_eq!(got_a, None);
         assert_eq!(missing, None);
+    }
+
+    /// A commented-out setting, as opposed to a comment in prose.
+    fn is_toml(line: &str) -> bool {
+        let table = line.starts_with('[') && line.ends_with(']');
+        let setting = line
+            .split_once(" = ")
+            .is_some_and(|(k, _)| k.chars().all(|c| c.is_ascii_lowercase() || c == '_'));
+        table || setting
+    }
+
+    #[test]
+    fn example_config_is_valid() {
+        let c = resolve(file(EXAMPLE), None, None, None).unwrap();
+        assert_eq!(c.profile().name, "staging");
+        // Every commented-out line is valid too, once uncommented.
+        let uncommented: String = EXAMPLE
+            .lines()
+            .map(|l| l.strip_prefix("# ").filter(|l| is_toml(l)).unwrap_or(l))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let c = resolve(file(&uncommented), None, None, None).unwrap();
+        assert_eq!(c.profiles.len(), 2);
+        assert_eq!(c.profile().name, "staging");
+    }
+
+    #[test]
+    fn write_example_refuses_to_overwrite() {
+        let dir = std::env::temp_dir().join(format!("vlt-init-{}", std::process::id()));
+        let path = dir.join("sub").join("config.toml");
+        assert_eq!(Config::write_example(Some(&path), false).unwrap(), path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE);
+        let err = Config::write_example(Some(&path), false).unwrap_err();
+        assert!(err.to_string().contains("--force"));
+        std::fs::write(&path, "x").unwrap();
+        Config::write_example(Some(&path), true).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), EXAMPLE);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

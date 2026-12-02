@@ -4,7 +4,7 @@ Save each Vault server you use as a profile, so that `^P` switches between them 
 
 ## Add profiles
 
-Create `~/.config/vlt/config.toml` (or `$XDG_CONFIG_HOME/vlt/config.toml`):
+Run `vlt init-config` to write a commented example to `~/.config/vlt/config.toml` (or `$XDG_CONFIG_HOME/vlt/config.toml`), then edit it:
 
 ```toml
 default_profile = "staging"

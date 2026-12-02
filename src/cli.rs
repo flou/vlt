@@ -38,6 +38,12 @@ pub enum Command {
     Run,
     /// Crawl, print every indexed path to stdout and exit (timing on stderr).
     Ls,
+    /// Write a commented example config to the config file path.
+    InitConfig {
+        /// Overwrite an existing file.
+        #[arg(long)]
+        force: bool,
+    },
 }
 
 impl Cli {
@@ -80,5 +86,12 @@ mod tests {
         assert!(matches!(cli.action(), Command::Ls));
         assert_eq!(cli.profile.as_deref(), Some("dev"));
         assert_eq!(cli.path, ["secret/a/"]);
+    }
+
+    #[test]
+    fn init_config_parses() {
+        let cli = Cli::parse_from(["vlt", "init-config", "--force", "--config", "/x.toml"]);
+        assert!(matches!(cli.action(), Command::InitConfig { force: true }));
+        assert_eq!(cli.config.as_deref(), Some(std::path::Path::new("/x.toml")));
     }
 }

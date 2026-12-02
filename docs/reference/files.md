@@ -8,7 +8,7 @@ vlt reads one config file and writes to one cache directory. It never writes a s
 |---|---|
 | all | `$XDG_CONFIG_HOME/vlt/config.toml`, else `~/.config/vlt/config.toml` |
 
-Read-only; vlt never writes it. See [Configuration file](configuration.md).
+vlt only reads it, except `vlt init-config`, which writes the commented example there. See [Configuration file](configuration.md).
 
 ## Cache directory
 

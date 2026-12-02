@@ -13,9 +13,9 @@ use crossterm::{execute, queue};
 use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
-use vlt::cli::{Cli, Command as Cmd};
 
 use vlt::app::{Action, App, Effect, Viewport};
+use vlt::cli::{Cli, Command as Cmd};
 use vlt::clipboard::Clipboard;
 use vlt::config::Config;
 use vlt::index::crawler;
@@ -27,6 +27,12 @@ use vlt::{cache, ui};
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    // Commands that need no Vault address run before the config is resolved.
+    if let Cmd::InitConfig { force } = cli.action() {
+        let path = Config::write_example(cli.config.as_deref(), *force)?;
+        println!("wrote {}", path.display());
+        return Ok(());
+    }
     let log = logging::init(cache::default_dir().as_deref());
     let mut config = Config::load(
         cli.config.as_deref(),
@@ -37,6 +43,7 @@ async fn main() -> anyhow::Result<()> {
     match cli.action() {
         Cmd::Ls => print_index(&config).await,
         Cmd::Run => tui(config, cli.no_cache, &log).await,
+        Cmd::InitConfig { .. } => unreachable!("handled above"),
     }
 }
 
