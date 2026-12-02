@@ -109,6 +109,13 @@ async fn tui(config: Config, cache: CacheUse, log: &LogHandle) -> anyhow::Result
     let mut terminal = ratatui::init();
     // Bracketed paste: a paste arrives whole, so it can't trigger single-key commands.
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
+    // ratatui's panic hook restores raw mode and the screen, but not this mode.
+    // Wrap it rather than replace it, so its restore still runs.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
+        previous(info);
+    }));
     let result = run(&mut terminal, config, cache, log).await;
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
