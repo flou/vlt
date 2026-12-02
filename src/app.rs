@@ -584,6 +584,7 @@ impl App {
                     self.crawl = CrawlState::Running(p);
                 }
             }
+            AppEvent::CrawlBatch(entries) => self.merge_crawl_batch(entries),
             AppEvent::CrawlDone(Ok(index)) => {
                 self.finish_crawl(true);
                 self.crawl_error = None;
@@ -615,6 +616,22 @@ impl App {
             }
         }
         Vec::new()
+    }
+
+    /// Add secrets a running first crawl has found so far, so they are
+    /// searchable now. Ignored once a finished index exists (a saved one, or an
+    /// earlier crawl), which stays in place until `CrawlDone` replaces it: the
+    /// final result is authoritative either way. A partial index keeps
+    /// `indexed_at` unset, so it never counts as a finished one.
+    fn merge_crawl_batch(&mut self, entries: Vec<SecretEntry>) {
+        if !matches!(self.crawl, CrawlState::Running(_)) || self.index.indexed_at.is_some() {
+            return;
+        }
+        let index = Arc::make_mut(&mut self.index);
+        index.entries.extend(entries);
+        index.entries.sort_unstable();
+        index.entries.dedup();
+        self.reindex_paths();
     }
 
     fn finish_crawl(&mut self, ok: bool) {
@@ -2846,5 +2863,98 @@ mod tests {
             [Effect::SwitchProfile(1)]
         ));
         assert!(app.palette.is_none());
+    }
+
+    // ------------------------------------------------ streamed crawl batches
+
+    fn first_crawl_app() -> App {
+        let (app, effects) = App::new(
+            vec!["staging".into()],
+            0,
+            "https://v".into(),
+            Duration::from_secs(1800),
+            None,
+            false,
+        );
+        assert!(starts_crawling(&effects));
+        app
+    }
+
+    fn batch(paths: &[&str]) -> Action {
+        Action::Event(AppEvent::CrawlBatch(
+            paths.iter().map(|p| entry(p)).collect(),
+        ))
+    }
+
+    fn selected_path(app: &App) -> Option<String> {
+        let hit = app.hits.get(app.search_state.selected()?)?;
+        app.paths.get(hit.idx).cloned()
+    }
+
+    #[test]
+    fn a_first_crawl_is_searchable_before_it_is_done() {
+        let mut app = first_crawl_app();
+        type_str(&mut app, "stripe");
+        assert!(app.hits.is_empty());
+        app.update(batch(&["prd/payments/stripe/api"]));
+        assert_eq!(app.hits.len(), 1, "a batch must be searchable at once");
+        assert_eq!(app.paths, ["secrets/prd/payments/stripe/api"]);
+        app.update(batch(&[
+            "prd/payments/stripe/webhook",
+            "prd/payments/stripe/api",
+        ]));
+        assert_eq!(app.hits.len(), 2, "a repeated entry is not added twice");
+        assert!(
+            app.index.indexed_at.is_none(),
+            "a partial index is not a finished one"
+        );
+    }
+
+    #[test]
+    fn the_final_result_replaces_the_streamed_entries() {
+        let mut app = first_crawl_app();
+        app.update(batch(&["gone/for/good"]));
+        finish_crawl_with(&mut app, sample_index());
+        assert_eq!(app.index.entries, sample_index().entries);
+        assert_eq!(app.paths.len(), 3);
+        assert!(app.index.indexed_at.is_some());
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_secret_as_batches_merge() {
+        let mut app = first_crawl_app();
+        type_str(&mut app, "api");
+        app.update(batch(&["stg/payments/stripe/api", "stg/zzz/api"]));
+        app.update(key(KeyCode::Down));
+        let chosen = selected_path(&app).expect("a selected hit");
+        // Entries that sort before and after the selected one arrive.
+        app.update(batch(&["aaa/api", "prd/payments/stripe/api", "zzz/api"]));
+        assert_eq!(selected_path(&app), Some(chosen));
+    }
+
+    #[test]
+    fn a_batch_is_ignored_when_a_cached_index_exists() {
+        let mut app = app();
+        app.crawl = CrawlState::Running(Progress::default());
+        let before = app.paths.clone();
+        app.update(batch(&["brand/new/secret"]));
+        assert_eq!(app.paths, before);
+        assert_eq!(app.index.entries, sample_index().entries);
+        // The final result still replaces the index as before.
+        let mut fresh = sample_index();
+        fresh.entries.push(entry("brand/new/secret"));
+        fresh.entries.sort();
+        finish_crawl_with(&mut app, fresh);
+        assert_eq!(app.paths.len(), 4);
+    }
+
+    #[test]
+    fn a_batch_that_arrives_after_the_crawl_ended_is_ignored() {
+        let mut app = first_crawl_app();
+        app.update(Action::Event(AppEvent::CrawlDone(Err(
+            VaultError::Unauthenticated,
+        ))));
+        app.update(batch(&["late/arrival"]));
+        assert!(app.paths.is_empty());
     }
 }

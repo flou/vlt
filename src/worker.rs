@@ -34,6 +34,8 @@ pub enum AppEvent {
     Token(Result<TokenInfo, VaultError>),
     WebUi(WebUi),
     CrawlProgress(Progress),
+    /// Secrets found since the last batch, while a crawl runs.
+    CrawlBatch(Vec<SecretEntry>),
     CrawlDone(Result<Index, VaultError>),
     Secret {
         generation: u64,
@@ -223,9 +225,17 @@ async fn crawl(
         Some(roots) => crawler::plan_from_roots(roots),
         None => crawler::discover(client).await?,
     };
-    crawler::crawl(Arc::clone(client), plan, limits, |p| {
-        let _ = events.send(AppEvent::CrawlProgress(p));
-    })
+    crawler::crawl_streaming(
+        Arc::clone(client),
+        plan,
+        limits,
+        |p| {
+            let _ = events.send(AppEvent::CrawlProgress(p));
+        },
+        |batch| {
+            let _ = events.send(AppEvent::CrawlBatch(batch));
+        },
+    )
     .await
 }
 

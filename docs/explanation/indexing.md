@@ -31,6 +31,8 @@ From the starting points, vlt walks the tree breadth-first, with `LIST <mount>/m
 
 Progress shows in the bottom line. While it runs, you keep searching the previous index.
 
+With no previous index (the first run, `--no-cache`, a new profile), there is nothing to search while a large Vault is crawled, so the crawl hands over the secrets it has found so far, at most every half second, and you can search and browse them as they arrive. This partial list is only a preview: the crawl saves nothing until it finishes, and its complete result then replaces it. With a previous index, vlt keeps showing that one until the crawl is done.
+
 ## Keeping it fresh
 
 The index is saved per profile in the cache directory and loaded at once at the next start, so vlt is usable before the network answers. Then:

@@ -94,6 +94,10 @@ where
 /// directories per second than anyone can read, and every report wakes the UI.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
 
+/// The shortest gap between two batches of newly found secrets. Each batch makes
+/// the app re-sort its paths and re-run the search, so it is rarer than progress.
+const BATCH_EVERY: Duration = Duration::from_millis(500);
+
 /// Lets a progress report through at most once per interval.
 struct ProgressThrottle {
     every: Duration,
@@ -283,7 +287,31 @@ pub async fn crawl(
     limits: Limits,
     on_progress: impl FnMut(Progress),
 ) -> Result<Index, VaultError> {
-    crawl_capped(client, plan, limits, Caps::DEFAULT, on_progress).await
+    crawl_streaming(client, plan, limits, on_progress, |_| {}).await
+}
+
+/// Like [`crawl`], and also hands `on_batch` the secrets found since the last
+/// batch, at most every 500 ms and once more at the end, so a caller with no
+/// index yet can search while the crawl runs. Every secret is in exactly one
+/// batch. The returned index stays authoritative: a failed crawl may have sent
+/// batches, but returns no index.
+pub async fn crawl_streaming(
+    client: Arc<VaultClient>,
+    plan: Plan,
+    limits: Limits,
+    on_progress: impl FnMut(Progress),
+    on_batch: impl FnMut(Vec<SecretEntry>),
+) -> Result<Index, VaultError> {
+    crawl_capped(
+        client,
+        plan,
+        limits,
+        Caps::DEFAULT,
+        BATCH_EVERY,
+        on_progress,
+        on_batch,
+    )
+    .await
 }
 
 async fn crawl_capped(
@@ -291,7 +319,9 @@ async fn crawl_capped(
     plan: Plan,
     limits: Limits,
     caps: Caps,
+    batch_every: Duration,
     mut on_progress: impl FnMut(Progress),
+    mut on_batch: impl FnMut(Vec<SecretEntry>),
 ) -> Result<Index, VaultError> {
     let mut pending: VecDeque<DirRef> = plan.seeds.into_iter().collect();
     let mut visited = HashSet::new();
@@ -301,6 +331,8 @@ async fn crawl_capped(
     let mut progress = Progress::default();
     let pacer = limits.pacer();
     let mut throttle = ProgressThrottle::new(PROGRESS_EVERY);
+    let mut batch_throttle = ProgressThrottle::new(batch_every);
+    let mut batch: Vec<SecretEntry> = Vec::new();
 
     loop {
         while tasks.len() < limits.concurrency.max(1) {
@@ -347,11 +379,15 @@ async fn crawl_capped(
                             mount: dir.mount.clone(),
                             dir: path,
                         });
-                    } else if entries.insert(SecretEntry {
-                        mount: dir.mount.clone(),
-                        path,
-                    }) {
-                        progress.secrets += 1;
+                    } else {
+                        let entry = SecretEntry {
+                            mount: dir.mount.clone(),
+                            path,
+                        };
+                        if entries.insert(entry.clone()) {
+                            progress.secrets += 1;
+                            batch.push(entry);
+                        }
                     }
                 }
             }
@@ -370,6 +406,12 @@ async fn crawl_capped(
         if throttle.due(Instant::now()) {
             on_progress(progress);
         }
+        if !batch.is_empty() && batch_throttle.due(Instant::now()) {
+            on_batch(std::mem::take(&mut batch));
+        }
+    }
+    if !batch.is_empty() {
+        on_batch(batch);
     }
     // The last report may have been throttled; the final count must arrive, since
     // the crawl summary is built from it.
@@ -507,9 +549,17 @@ mod tests {
             max_depth: 64,
             max_paths: 3,
         };
-        let err = crawl_capped(client, root_plan(), Limits::concurrency(2), caps, |_| {})
-            .await
-            .unwrap_err();
+        let err = crawl_capped(
+            client,
+            root_plan(),
+            Limits::concurrency(2),
+            caps,
+            Duration::ZERO,
+            |_| {},
+            |_| {},
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, VaultError::CrawlTooLarge(_)), "{err:?}");
     }
 
@@ -521,10 +571,83 @@ mod tests {
             root_plan(),
             Limits::concurrency(2),
             Caps::DEFAULT,
+            Duration::ZERO,
+            |_| {},
             |_| {},
         )
         .await
         .unwrap();
         assert_eq!(index.entries.len(), 5);
+    }
+
+    async fn two_level_tree() -> (wiremock::MockServer, Arc<VaultClient>) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        for (at, keys) in [
+            ("/v1/secrets/metadata", json!(["a/", "b/", "top"])),
+            ("/v1/secrets/metadata/a", json!(["a1", "a2"])),
+            ("/v1/secrets/metadata/b", json!(["b1"])),
+        ] {
+            Mock::given(method("LIST"))
+                .and(path(at))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(json!({"data": {"keys": keys}})),
+                )
+                .mount(&server)
+                .await;
+        }
+        let client = VaultClient::new(
+            &server.uri(),
+            secrecy::SecretString::from("t".to_owned()),
+            None,
+        )
+        .unwrap();
+        (server, Arc::new(client))
+    }
+
+    #[tokio::test]
+    async fn batches_arrive_during_the_crawl_and_their_union_is_the_result() {
+        let (_server, client) = two_level_tree().await;
+        let mut batches: Vec<Vec<SecretEntry>> = Vec::new();
+        let index = crawl_capped(
+            client,
+            root_plan(),
+            Limits::concurrency(1),
+            Caps::DEFAULT,
+            Duration::ZERO,
+            |_| {},
+            |b| batches.push(b),
+        )
+        .await
+        .unwrap();
+        assert!(batches.len() >= 2, "one batch per listing: {batches:?}");
+        assert!(batches.iter().all(|b| !b.is_empty()));
+        let mut all: Vec<SecretEntry> = batches.into_iter().flatten().collect();
+        all.sort();
+        assert_eq!(all, index.entries, "each secret is sent exactly once");
+        assert_eq!(index.entries.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn batches_are_throttled_and_the_last_one_is_flushed() {
+        let (_server, client) = two_level_tree().await;
+        let mut batches: Vec<Vec<SecretEntry>> = Vec::new();
+        let index = crawl_capped(
+            client,
+            root_plan(),
+            Limits::concurrency(1),
+            Caps::DEFAULT,
+            Duration::from_secs(3600),
+            |_| {},
+            |b| batches.push(b),
+        )
+        .await
+        .unwrap();
+        // The first batch goes out at once; the rest wait for the final flush.
+        assert_eq!(batches.len(), 2, "{batches:?}");
+        let mut all: Vec<SecretEntry> = batches.into_iter().flatten().collect();
+        all.sort();
+        assert_eq!(all, index.entries);
     }
 }
