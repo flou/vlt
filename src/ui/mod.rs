@@ -437,13 +437,7 @@ mod tests {
     fn search_draws_the_right_window_deep_in_a_long_list() {
         let mut app = app();
         app.paths = (0..ROWS).map(|i| format!("secret/s{i:05}")).collect();
-        app.hits = (0..ROWS)
-            .map(|idx| Hit {
-                idx,
-                score: 0,
-                indices: Vec::new(),
-            })
-            .collect();
+        app.hits = (0..ROWS).map(|idx| Hit { idx, score: 0 }).collect();
         app.search_state.select(Some(9_000));
         let buf = render(&app);
         assert_window(&buf, &app.search_state, |i| format!("secret/s{i:05}"));

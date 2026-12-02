@@ -6,6 +6,7 @@ use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
 use super::{DIM, SELECTED, accent, text};
 use crate::app::{App, CrawlState, Focus};
+use crate::search::Highlighter;
 
 /// Draws the query and the results; returns the rows the results have.
 pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
@@ -62,9 +63,13 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     let width = list.width.saturating_sub(3) as usize;
     let height = list.height as usize;
     let (rows, mut state) = super::window(&app.search_state, app.hits.len(), height);
+    let mut highlighter = Highlighter::new(app.query.value());
     let items: Vec<ListItem> = app.hits[rows]
         .iter()
-        .map(|h| ListItem::new(text::path_line(&app.paths[h.idx], &h.indices, width)))
+        .map(|h| {
+            let path = &app.paths[h.idx];
+            ListItem::new(text::path_line(path, &highlighter.indices(path), width))
+        })
         .collect();
     let list_widget = List::new(items)
         .highlight_style(SELECTED)

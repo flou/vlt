@@ -49,7 +49,7 @@ Replies come back asynchronously, so a reply may arrive after you have moved on.
 | `src/vault/stats.rs` | Per-endpoint request counters for the log panel |
 | `src/index/mod.rs` | `Index`: mounts, sorted entries, unlisted directories; directory views for the browser |
 | `src/index/crawler.rs` | Mount and ACL discovery, bounded-concurrency breadth-first crawl |
-| `src/search.rs` | nucleo fuzzy search over full paths, with a minimum score against scattered matches |
+| `src/search.rs` | nucleo fuzzy search over full paths, with a minimum score against scattered matches. A query that only extends the previous one searches that search's candidates, and highlight positions are computed only for the rows drawn |
 | `src/target.rs` | Parses `:` input: paths, API paths, `vault` commands, web UI URLs |
 | `src/share.rs` | Renders `vault kv` commands, UI URLs, JSON, YAML, `KEY=value` |
 | `src/keymap.rs` | `DEFAULT_BINDINGS`, key parsing, user remapping, conflict checks |

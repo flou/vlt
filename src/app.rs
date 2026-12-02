@@ -14,7 +14,7 @@ use crate::index::{Index, Node, NodeKind, Scope, SecretEntry};
 use crate::input::{self, Edit, Input};
 use crate::keymap::{Action as KeyAction, Context, Keymap};
 use crate::logging::LogBuffer;
-use crate::search::{Hit, Searcher};
+use crate::search::{Hit, Narrowing, Searcher};
 use crate::share::{self, Format, WebUi};
 use crate::target::{self, Target};
 use crate::vault::{RequestStats, SecretData, SecretMeta, TokenInfo, VaultError};
@@ -232,6 +232,7 @@ pub struct App {
     /// Full paths, parallel to `index.entries`; the search haystack.
     pub paths: Vec<String>,
     searcher: Searcher,
+    search_memo: Narrowing,
     pub query: Input,
     pub hits: Vec<Hit>,
     pub search_state: Cursor,
@@ -312,6 +313,7 @@ impl App {
             index: Index::default(),
             paths: Vec::new(),
             searcher: Searcher::default(),
+            search_memo: Narrowing::default(),
             query: Input::default(),
             hits: Vec::new(),
             search_state: Cursor::default(),
@@ -666,6 +668,7 @@ impl App {
             .cloned();
         let keep_node = self.selected_node().cloned();
         self.paths = self.index.full_paths();
+        self.search_memo = Narrowing::default();
         self.run_search(keep_hit.as_deref());
         self.refresh_browse(keep_node.as_ref());
     }
@@ -674,7 +677,9 @@ impl App {
     /// same row when it is gone; without it, select the top hit.
     fn run_search(&mut self, keep: Option<&str>) {
         let row = self.search_state.selected().unwrap_or(0);
-        self.hits = self.searcher.search(self.query.value(), &self.paths);
+        self.hits =
+            self.searcher
+                .search_narrowing(self.query.value(), &self.paths, &mut self.search_memo);
         let pos = match keep {
             None => 0,
             Some(path) => self
@@ -1563,6 +1568,41 @@ mod tests {
             version: Some(3),
             created_time: None,
         }
+    }
+
+    fn hit_paths(app: &App) -> Vec<String> {
+        app.hits.iter().map(|h| app.paths[h.idx].clone()).collect()
+    }
+
+    #[test]
+    fn typing_narrows_to_the_same_hits_as_a_fresh_search() {
+        let mut app = app();
+        let mut fresh = Searcher::default();
+        for c in "stripe api".chars() {
+            type_str(&mut app, &c.to_string());
+            let want: Vec<String> = fresh
+                .search(app.query.value(), &app.paths)
+                .iter()
+                .map(|h| app.paths[h.idx].clone())
+                .collect();
+            assert_eq!(hit_paths(&app), want, "query {:?}", app.query.value());
+        }
+        assert!(!app.hits.is_empty());
+    }
+
+    #[test]
+    fn narrowing_sees_paths_added_by_an_index_update() {
+        let mut app = app();
+        type_str(&mut app, "pay");
+        let mut index = sample_index();
+        index.insert(entry("new/payments/entry"));
+        app.install_index(index);
+        type_str(&mut app, "m");
+        assert!(
+            hit_paths(&app).contains(&"secrets/new/payments/entry".to_string()),
+            "{:?}",
+            hit_paths(&app)
+        );
     }
 
     #[test]
