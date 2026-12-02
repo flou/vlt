@@ -271,6 +271,8 @@ pub struct App {
     pub flash: Option<Flash>,
     generation: u64,
     pub should_quit: bool,
+    /// Set when a tick changed what the screen shows; see `take_redraw`.
+    redraw: bool,
 }
 
 impl App {
@@ -337,6 +339,7 @@ impl App {
             flash: None,
             generation: 0,
             should_quit: false,
+            redraw: false,
         };
         app.install_index(cached.unwrap_or_default());
         let mut effects = vec![
@@ -448,6 +451,13 @@ impl App {
         });
     }
 
+    /// Whether a tick since the last call changed what the screen shows, so the
+    /// event loop can skip frames for ticks that changed nothing. Other actions
+    /// always redraw and do not set it.
+    pub fn take_redraw(&mut self) -> bool {
+        std::mem::take(&mut self.redraw)
+    }
+
     fn on_tick(&mut self) -> Vec<Effect> {
         if self
             .flash
@@ -455,6 +465,7 @@ impl App {
             .is_some_and(|f| f.at.elapsed() > FLASH_FOR)
         {
             self.flash = None;
+            self.redraw = true;
         }
         let mut effects = self.preview_fetch(Instant::now());
         let due = self
@@ -466,6 +477,10 @@ impl App {
             && matches!(self.token, TokenState::Valid { .. })
         {
             effects.extend(self.start_crawl(false));
+        }
+        // A metadata fetch marks the preview loading; a crawl shows its progress.
+        if !effects.is_empty() {
+            self.redraw = true;
         }
         effects
     }
@@ -2169,6 +2184,45 @@ mod tests {
         app.last_crawl = Instant::now().checked_sub(Duration::from_secs(3600));
         app.token = TokenState::Invalid("expired".into());
         assert!(app.update(Action::Tick).is_empty());
+    }
+
+    #[test]
+    fn an_idle_tick_asks_for_no_redraw() {
+        let mut app = app();
+        app.last_crawl = Some(Instant::now());
+        assert!(app.update(Action::Tick).is_empty());
+        assert!(!app.take_redraw());
+    }
+
+    #[test]
+    fn a_tick_that_clears_the_flash_asks_for_a_redraw() {
+        let mut app = app();
+        app.last_crawl = Some(Instant::now());
+        app.flash("hello", false);
+        app.update(Action::Tick);
+        assert!(!app.take_redraw(), "the flash is still showing");
+        let long_ago = Instant::now().checked_sub(FLASH_FOR * 2).unwrap();
+        app.flash.as_mut().unwrap().at = long_ago;
+        app.update(Action::Tick);
+        assert!(app.flash.is_none());
+        assert!(app.take_redraw());
+        assert!(!app.take_redraw(), "taking the flag clears it");
+    }
+
+    #[test]
+    fn a_tick_that_fetches_the_preview_asks_for_a_redraw() {
+        let mut app = app();
+        app.last_crawl = Some(Instant::now());
+        type_str(&mut app, "stripe");
+        app.preview = true;
+        let entry = app.current_entry().unwrap();
+        let due = Instant::now().checked_sub(PREVIEW_DELAY).unwrap();
+        app.hover = Some((entry.clone(), due));
+        assert!(matches!(
+            app.update(Action::Tick).as_slice(),
+            [Effect::Send(Command::ReadMetadata(e))] if *e == entry
+        ));
+        assert!(app.take_redraw());
     }
 
     #[test]

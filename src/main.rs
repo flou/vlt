@@ -359,6 +359,39 @@ fn draw(terminal: &mut DefaultTerminal, app: &App) -> std::io::Result<Viewport> 
     Ok(viewport)
 }
 
+/// How often to redraw when nothing happens, so time-based labels (token TTL,
+/// "indexed 3m ago") stay current without a frame on every tick.
+const CLOCK_EVERY: Duration = Duration::from_secs(1);
+/// Worker events handled together before the next frame. Bounded so a flood of
+/// events cannot starve the keyboard.
+const MAX_BATCH: usize = 256;
+
+/// Decides when the event loop draws: after anything that may have changed the
+/// screen, and otherwise once every `CLOCK_EVERY`.
+#[derive(Debug, Default)]
+struct FrameGate {
+    dirty: bool,
+    last: Option<Instant>,
+}
+
+impl FrameGate {
+    fn mark(&mut self) {
+        self.dirty = true;
+    }
+
+    fn due(&self, now: Instant) -> bool {
+        self.dirty
+            || self
+                .last
+                .is_none_or(|last| now.saturating_duration_since(last) >= CLOCK_EVERY)
+    }
+
+    fn drawn(&mut self, now: Instant) {
+        self.dirty = false;
+        self.last = Some(now);
+    }
+}
+
 async fn run(
     terminal: &mut DefaultTerminal,
     config: Config,
@@ -381,26 +414,83 @@ async fn run(
     rt.apply(&mut app, effects);
 
     let mut input = EventStream::new();
-    // Frequent enough for the preview's hover delay; ticks that change nothing are cheap.
+    // Frequent enough for the preview's hover delay; a tick draws only when it
+    // changed something (see `App::take_redraw`), so idle ticks cost no frame.
     let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut frames = FrameGate::default();
 
     while !app.should_quit {
-        app.viewport = draw(terminal, &app)?;
+        if frames.due(Instant::now()) {
+            app.viewport = draw(terminal, &app)?;
+            frames.drawn(Instant::now());
+        }
         let action = tokio::select! {
             maybe = input.next() => match maybe {
                 Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => Action::Key(key),
                 Some(Ok(Event::Paste(text))) => Action::Paste(text),
-                Some(Ok(_)) => continue, // resize & co: just redraw
+                Some(Ok(_)) => {
+                    // Resize & co: just redraw.
+                    frames.mark();
+                    continue;
+                }
                 Some(Err(e)) => return Err(e.into()),
                 None => break,
             },
             Some(event) = rt.events.recv() => Action::Event(event),
             _ = tick.tick() => Action::Tick,
         };
+        let is_tick = matches!(action, Action::Tick);
+        let is_event = matches!(action, Action::Event(_));
         let effects = app.update(action);
         rt.apply(&mut app, effects);
+        if is_event {
+            // Handle what else the worker has queued before drawing, so a burst of
+            // replies costs one frame instead of one each.
+            for _ in 0..MAX_BATCH {
+                let Ok(event) = rt.events.try_recv() else {
+                    break;
+                };
+                let effects = app.update(Action::Event(event));
+                rt.apply(&mut app, effects);
+            }
+        }
+        // Always take the flag, so a stale one does not cost a later frame.
+        let tick_changed = app.take_redraw();
+        if !is_tick || tick_changed {
+            frames.mark();
+        }
     }
     rt.clipboard.clear_pending();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_first_frame_is_always_drawn() {
+        assert!(FrameGate::default().due(Instant::now()));
+    }
+
+    #[test]
+    fn a_clean_screen_redraws_only_for_the_clock() {
+        let mut frames = FrameGate::default();
+        let now = Instant::now();
+        frames.drawn(now);
+        assert!(!frames.due(now + CLOCK_EVERY / 2));
+        assert!(frames.due(now + CLOCK_EVERY));
+    }
+
+    #[test]
+    fn a_change_redraws_at_once_and_drawing_clears_it() {
+        let mut frames = FrameGate::default();
+        let now = Instant::now();
+        frames.drawn(now);
+        frames.mark();
+        assert!(frames.due(now));
+        frames.drawn(now);
+        assert!(!frames.due(now));
+    }
 }

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -87,6 +87,33 @@ where
             }
             result => return result,
         }
+    }
+}
+
+/// The shortest gap between two progress reports. A crawl lists far more
+/// directories per second than anyone can read, and every report wakes the UI.
+const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+
+/// Lets a progress report through at most once per interval.
+struct ProgressThrottle {
+    every: Duration,
+    last: Option<Instant>,
+}
+
+impl ProgressThrottle {
+    fn new(every: Duration) -> Self {
+        Self { every, last: None }
+    }
+
+    /// Whether a report made at `now` should go out; the first one always does.
+    fn due(&mut self, now: Instant) -> bool {
+        let due = self
+            .last
+            .is_none_or(|last| now.saturating_duration_since(last) >= self.every);
+        if due {
+            self.last = Some(now);
+        }
+        due
     }
 }
 
@@ -211,6 +238,9 @@ pub fn seeds_from_acl(acl: &Value, mounts: &[String]) -> Vec<DirRef> {
 /// `Index::unlisted`. Transient errors (429, 5xx) are retried; any error left
 /// after that fails the whole crawl, so the caller keeps its previous index
 /// rather than replacing it with one that silently lacks whole subtrees.
+///
+/// `on_progress` is called at most every 100 ms while the crawl runs, then once
+/// more with the final count when it completes.
 pub async fn crawl(
     client: Arc<VaultClient>,
     plan: Plan,
@@ -224,6 +254,7 @@ pub async fn crawl(
     let mut tasks = JoinSet::new();
     let mut progress = Progress::default();
     let pacer = limits.pacer();
+    let mut throttle = ProgressThrottle::new(PROGRESS_EVERY);
 
     loop {
         while tasks.len() < limits.concurrency.max(1) {
@@ -278,8 +309,13 @@ pub async fn crawl(
             }
             Err(e) => return Err(e),
         }
-        on_progress(progress);
+        if throttle.due(Instant::now()) {
+            on_progress(progress);
+        }
     }
+    // The last report may have been throttled; the final count must arrive, since
+    // the crawl summary is built from it.
+    on_progress(progress);
 
     unlisted.sort();
     Ok(Index {
@@ -300,6 +336,17 @@ mod tests {
             mount: mount.into(),
             dir: dir.into(),
         }
+    }
+
+    #[test]
+    fn progress_is_reported_at_most_once_per_interval() {
+        let mut throttle = ProgressThrottle::new(PROGRESS_EVERY);
+        let start = Instant::now();
+        assert!(throttle.due(start), "the first report goes out at once");
+        assert!(!throttle.due(start + PROGRESS_EVERY / 2));
+        assert!(throttle.due(start + PROGRESS_EVERY));
+        assert!(!throttle.due(start + PROGRESS_EVERY + PROGRESS_EVERY / 2));
+        assert!(throttle.due(start + PROGRESS_EVERY * 3));
     }
 
     #[test]

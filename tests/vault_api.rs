@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
-use vlt::index::crawler::{self, Limits, Plan};
+use vlt::index::crawler::{self, Limits, Plan, Progress};
 use vlt::index::{DirRef, SecretEntry};
 use vlt::vault::{Endpoint, Flavor, RequestStats, VaultClient, VaultError};
 use wiremock::matchers::{header, method, path};
@@ -98,9 +98,9 @@ async fn discover_and_crawl_whole_tree() {
         ]
     );
 
-    let mut last = None;
+    let mut reports = Vec::new();
     let index = crawler::crawl(Arc::clone(&client), plan, Limits::concurrency(3), |p| {
-        last = Some(p)
+        reports.push(p)
     })
     .await
     .unwrap();
@@ -115,7 +115,15 @@ async fn discover_and_crawl_whole_tree() {
     );
     let unlisted: Vec<_> = index.unlisted.iter().map(DirRef::full_path).collect();
     assert_eq!(unlisted, ["secrets/locked/", "secrets/team/"]);
-    assert_eq!(last.unwrap().secrets, 3);
+    // Progress is throttled, but the final count always arrives.
+    assert_eq!(
+        reports.last(),
+        Some(&Progress {
+            dirs: 6,
+            secrets: 3
+        })
+    );
+    assert!(reports.len() <= 6, "at most one report per directory");
     // Every directory is listed exactly once (team/x/ is reached via seed only).
     assert_eq!(client.request_count(), 2 + 6);
     let stats = client.stats();
