@@ -486,6 +486,7 @@ async fn client_only_ever_sends_get_or_list() {
     let _ = c.list_kv_mounts().await;
     let _ = c.resultant_acl().await;
     let _ = c.list("secrets", "app/").await;
+    let _ = c.metadata("secrets", "app/db").await;
     let _ = c.read("secrets", "app/db").await;
     let plan = crawler::discover(&c).await.unwrap();
     crawler::crawl(Arc::clone(&c), plan, Limits::concurrency(4), |_| {})
@@ -494,6 +495,22 @@ async fn client_only_ever_sends_get_or_list() {
 
     let requests = server.received_requests().await.unwrap();
     assert!(!requests.is_empty());
+    // Every public method must actually have sent something, or the guard
+    // below would pass for a method it never exercised.
+    for needle in [
+        "/auth/token/lookup-self",
+        "/sys/seal-status",
+        "/sys/internal/ui/mounts",
+        "/sys/internal/ui/resultant-acl",
+        "/v1/secrets/metadata/app/db",
+        "/v1/secrets/data/app/db",
+    ] {
+        assert!(
+            requests.iter().any(|r| r.url.path().ends_with(needle)),
+            "no request reached {needle}"
+        );
+    }
+    assert!(requests.iter().any(|r| r.method.as_str() == "LIST"));
     for req in requests {
         assert!(
             matches!(req.method.as_str(), "GET" | "LIST"),
