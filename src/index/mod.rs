@@ -95,6 +95,14 @@ pub struct Index {
     pub indexed_at: Option<SystemTime>,
 }
 
+impl Index {
+    /// How many unlisted directories are worth telling the user about: a mount root
+    /// the token cannot list is the normal state of a token scoped to a subtree.
+    pub fn unlisted_below_roots(&self) -> usize {
+        self.unlisted.iter().filter(|d| !d.dir.is_empty()).count()
+    }
+}
+
 /// How many entries `new` has that `old` lacks, and how many `old` has that
 /// `new` lacks. Both lists must be sorted and unique, as `Index::entries` is:
 /// one merge walk replaces two hash sets of every entry.
@@ -263,6 +271,18 @@ mod tests {
             mount: mount.into(),
             path: path.into(),
         }
+    }
+
+    #[test]
+    fn a_locked_mount_root_is_not_counted_as_worth_reporting() {
+        let mut index = index();
+        let below = index.unlisted_below_roots();
+        index.unlisted.push(DirRef {
+            mount: "secrets".into(),
+            dir: String::new(),
+        });
+        assert_eq!(index.unlisted.len(), below + 1);
+        assert_eq!(index.unlisted_below_roots(), below);
     }
 
     fn index() -> Index {

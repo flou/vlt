@@ -191,8 +191,8 @@ fn index_status(app: &App) -> Vec<Span<'static>> {
                     Style::new().fg(Color::Yellow),
                 ));
             }
-            if !app.index.unlisted.is_empty() {
-                let n = app.index.unlisted.len();
+            let n = app.index.unlisted_below_roots();
+            if n > 0 {
                 spans.push(Span::styled(
                     format!(" · {n} dir{} not listable", if n == 1 { "" } else { "s" }),
                     DIM,
