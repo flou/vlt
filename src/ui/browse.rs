@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
 use super::{DIM, SELECTED, accent};
 use crate::app::App;
@@ -66,9 +66,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
         return list.height as usize;
     }
     let dir_style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
-    let items: Vec<ListItem> = app
-        .browse
-        .nodes
+    let height = list.height as usize;
+    let (rows, mut state) = super::window(&app.browse.state, app.browse.nodes.len(), height);
+    let items: Vec<ListItem> = app.browse.nodes[rows]
         .iter()
         .map(|node| {
             let line = match node.kind {
@@ -92,11 +92,6 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     let widget = List::new(items)
         .highlight_style(SELECTED)
         .highlight_symbol(Line::styled("▌ ", Style::new().fg(accent())));
-    let height = list.height as usize;
-    let cursor = &app.browse.state;
-    let mut state = ListState::default()
-        .with_offset(cursor.offset(app.browse.nodes.len(), height))
-        .with_selected(cursor.selected());
     f.render_stateful_widget(widget, list, &mut state);
     height
 }

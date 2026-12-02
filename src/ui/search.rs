@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph};
 
 use super::{DIM, SELECTED, accent, text};
 use crate::app::{App, CrawlState, Focus};
@@ -60,19 +60,15 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     }
 
     let width = list.width.saturating_sub(3) as usize;
-    let items: Vec<ListItem> = app
-        .hits
+    let height = list.height as usize;
+    let (rows, mut state) = super::window(&app.search_state, app.hits.len(), height);
+    let items: Vec<ListItem> = app.hits[rows]
         .iter()
         .map(|h| ListItem::new(text::path_line(&app.paths[h.idx], &h.indices, width)))
         .collect();
     let list_widget = List::new(items)
         .highlight_style(SELECTED)
         .highlight_symbol(Line::styled("▌ ", Style::new().fg(accent())));
-    let height = list.height as usize;
-    let cursor = &app.search_state;
-    let mut state = ListState::default()
-        .with_offset(cursor.offset(app.hits.len(), height))
-        .with_selected(cursor.selected());
     f.render_stateful_widget(list_widget, list, &mut state);
     height
 }

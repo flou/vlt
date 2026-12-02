@@ -7,15 +7,16 @@ mod search;
 pub mod text;
 
 use std::cell::Cell;
+use std::ops::Range;
 use std::time::{Instant, SystemTime};
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{ListState, Paragraph};
 
-use crate::app::{App, CrawlState, Focus, Mode, TokenState, Viewport};
+use crate::app::{App, CrawlState, Cursor, Focus, Mode, TokenState, Viewport};
 use crate::input::Input;
 use crate::keymap::{Action, Context};
 use crate::share::Format;
@@ -44,6 +45,19 @@ pub(crate) const VALUE: Style = Style::new();
 pub(crate) const SELECTED: Style = Style::new()
     .bg(Color::Rgb(45, 50, 60))
     .add_modifier(Modifier::BOLD);
+
+/// The rows a `height`-row list over `len` rows shows, and the state to draw just
+/// those rows with. Lists build items for this window only: styling every row of a
+/// large index on each frame costs tens of milliseconds for rows nobody sees.
+pub(crate) fn window(cursor: &Cursor, len: usize, height: usize) -> (Range<usize>, ListState) {
+    let offset = cursor.offset(len, height);
+    let rows = offset..(offset + height).min(len);
+    // The cursor is always inside the window; clamping only guards the arithmetic.
+    let selected = cursor
+        .selected()
+        .map(|s| s.saturating_sub(offset).min(rows.len().saturating_sub(1)));
+    (rows, ListState::default().with_selected(selected))
+}
 
 /// Draws a frame. Rendering only reads the app; it returns what it measured, for the
 /// next key press to page and scroll by.
@@ -312,4 +326,138 @@ fn fit_hints(hints: &[(String, &str)], room: usize) -> String {
         parts.remove(parts.len().saturating_sub(2));
     }
     String::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
+
+    use super::*;
+    use crate::app::{Cursor, Mode};
+    use crate::index::{Index, Node, NodeKind};
+    use crate::search::Hit;
+
+    const ROWS: usize = 10_000;
+
+    fn cursor_at(selected: Option<usize>) -> Cursor {
+        let mut cursor = Cursor::default();
+        cursor.select(selected);
+        cursor
+    }
+
+    #[test]
+    fn window_of_a_short_list_is_all_of_it() {
+        let (rows, state) = window(&cursor_at(Some(3)), 5, 20);
+        assert_eq!(rows, 0..5);
+        assert_eq!(state.offset(), 0);
+        assert_eq!(state.selected(), Some(3));
+    }
+
+    #[test]
+    fn window_deep_in_a_long_list_holds_only_the_visible_rows() {
+        let cursor = cursor_at(Some(90_000));
+        let offset = cursor.offset(100_000, 40);
+        let (rows, state) = window(&cursor, 100_000, 40);
+        assert_eq!(rows, offset..offset + 40);
+        assert_eq!(state.offset(), 0);
+        assert_eq!(state.selected(), Some(90_000 - offset));
+    }
+
+    #[test]
+    fn window_at_the_end_and_without_a_selection() {
+        let (rows, state) = window(&cursor_at(Some(99)), 100, 10);
+        assert_eq!(rows, 90..100);
+        assert_eq!(state.selected(), Some(9));
+        let (rows, state) = window(&cursor_at(None), 100, 10);
+        assert_eq!(rows, 0..10);
+        assert_eq!(state.selected(), None);
+    }
+
+    fn app() -> App {
+        let (mut app, _) = App::new(
+            vec!["dev".into()],
+            0,
+            "https://v".into(),
+            Duration::from_secs(1800),
+            Some(Index::default()),
+            true,
+        );
+        app.crawl = CrawlState::Idle;
+        app.preview = false;
+        app
+    }
+
+    fn render(app: &App) -> Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(60, 20)).unwrap();
+        terminal.draw(|f| _ = draw(f, app)).unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn row(buf: &Buffer, y: u16) -> String {
+        (0..buf.area.width)
+            .map(|x| buf[(x, y)].symbol())
+            .collect::<String>()
+            .trim_end()
+            .to_owned()
+    }
+
+    /// The list starts below the header (1 row) and the query (2 rows), and stops
+    /// above the footer: 16 rows on a 20-row terminal.
+    const LIST_TOP: u16 = 3;
+    const LIST_HEIGHT: usize = 16;
+
+    /// Checks the drawn list is rows `offset..` of `labels`, with the cursor's row
+    /// marked and highlighted.
+    fn assert_window(buf: &Buffer, cursor: &Cursor, label: impl Fn(usize) -> String) {
+        let offset = cursor.offset(ROWS, LIST_HEIGHT);
+        assert!(offset > 0, "the test must scroll");
+        let selected = cursor.selected().unwrap();
+        for i in 0..LIST_HEIGHT {
+            let y = LIST_TOP + i as u16;
+            let mark = if offset + i == selected { "▌ " } else { "  " };
+            assert_eq!(row(buf, y), format!("{mark}{}", label(offset + i)));
+            let bg = buf[(5, y)].bg;
+            assert_eq!(
+                bg == SELECTED.bg.unwrap(),
+                offset + i == selected,
+                "row {i}"
+            );
+        }
+    }
+
+    #[test]
+    fn search_draws_the_right_window_deep_in_a_long_list() {
+        let mut app = app();
+        app.paths = (0..ROWS).map(|i| format!("secret/s{i:05}")).collect();
+        app.hits = (0..ROWS)
+            .map(|idx| Hit {
+                idx,
+                score: 0,
+                indices: Vec::new(),
+            })
+            .collect();
+        app.search_state.select(Some(9_000));
+        let buf = render(&app);
+        assert_window(&buf, &app.search_state, |i| format!("secret/s{i:05}"));
+    }
+
+    #[test]
+    fn browse_draws_the_right_window_deep_in_a_long_list() {
+        let mut app = app();
+        app.mode = Mode::Browse;
+        app.browse.mount = Some("secret".into());
+        app.browse.nodes = (0..ROWS)
+            .map(|i| Node {
+                kind: NodeKind::Secret,
+                name: format!("n{i:05}"),
+            })
+            .collect();
+        app.browse.state.select(Some(7_000));
+        let buf = render(&app);
+        assert_window(&buf, &app.browse.state, |i| format!("  n{i:05}"));
+    }
 }
