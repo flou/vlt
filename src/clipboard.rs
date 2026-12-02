@@ -1,6 +1,6 @@
 //! System clipboard with auto-clear for sensitive values.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
@@ -86,11 +86,14 @@ fn exclude_from_history(set: arboard::Set<'_>) -> arboard::Set<'_> {
     set
 }
 
+/// The last sensitive value we put on the clipboard, to clear on exit. Shared with
+/// [`ExitGuard`] so a panic hook can reach it.
+type Pending = Arc<Mutex<Option<Arc<SecretString>>>>;
+
 pub struct Clipboard {
     backend: Arc<dyn Backend>,
     clear_after: Duration,
-    /// Last sensitive value we put on the clipboard, cleared on exit.
-    pending: Option<Arc<SecretString>>,
+    pending: Pending,
 }
 
 impl Clipboard {
@@ -102,7 +105,7 @@ impl Clipboard {
         Self {
             backend,
             clear_after,
-            pending: None,
+            pending: Pending::default(),
         }
     }
 
@@ -116,24 +119,75 @@ impl Clipboard {
 
     pub fn copy(&mut self, value: SecretString, sensitive: bool) -> Result<(), String> {
         self.backend.set(value.expose_secret(), sensitive)?;
+        let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         if sensitive && !self.clear_after.is_zero() {
             let value = Arc::new(value);
-            self.pending = Some(Arc::clone(&value));
+            *pending = Some(Arc::clone(&value));
             let delay = self.clear_after;
             let backend = Arc::clone(&self.backend);
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
-                clear_if_unchanged(backend.as_ref(), &value);
+                // arboard talks to the display server or the pasteboard
+                // synchronously; keep that off the async workers.
+                let _ = tokio::task::spawn_blocking(move || {
+                    clear_if_unchanged(backend.as_ref(), &value);
+                })
+                .await;
             });
         } else {
-            self.pending = None;
+            *pending = None;
         }
         Ok(())
     }
 
     /// Clears the clipboard now if it still holds our last sensitive value.
     pub fn clear_pending(&mut self) {
-        if let Some(value) = self.pending.take() {
+        let value = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(value) = value {
+            clear_if_unchanged(self.backend.as_ref(), &value);
+        }
+    }
+
+    /// A handle that clears the pending value from somewhere `Clipboard` can't be
+    /// reached, such as a panic hook.
+    pub fn exit_guard(&self) -> ExitGuard {
+        ExitGuard {
+            backend: Arc::clone(&self.backend),
+            pending: Arc::clone(&self.pending),
+        }
+    }
+}
+
+impl Drop for Clipboard {
+    /// Every way out of the TUI drops the clipboard, an error or an unwinding panic
+    /// included, so the secret never outlives vlt.
+    fn drop(&mut self) {
+        self.clear_pending();
+    }
+}
+
+/// Clears the pending value on the way out of a panic. See [`Clipboard::exit_guard`].
+#[derive(Clone)]
+pub struct ExitGuard {
+    backend: Arc<dyn Backend>,
+    pending: Pending,
+}
+
+impl ExitGuard {
+    /// Clears the clipboard if it still holds our last sensitive value. Safe in a
+    /// panic hook: it never waits for the lock (the panicking thread may hold it)
+    /// and reads through a poisoned one.
+    pub fn clear_now(&self) {
+        let value = match self.pending.try_lock() {
+            Ok(mut pending) => pending.take(),
+            Err(TryLockError::Poisoned(e)) => e.into_inner().take(),
+            Err(TryLockError::WouldBlock) => return,
+        };
+        if let Some(value) = value {
             clear_if_unchanged(self.backend.as_ref(), &value);
         }
     }
@@ -224,5 +278,73 @@ mod tests {
         backend.set("copied elsewhere", false).unwrap();
         clipboard.clear_pending();
         assert_eq!(backend.get().as_deref(), Some("copied elsewhere"));
+    }
+
+    #[tokio::test]
+    async fn dropping_the_clipboard_clears_a_pending_secret() {
+        let (mut clipboard, backend) = fake(Duration::from_secs(30));
+        clipboard.copy("s3cret".into(), true).unwrap();
+        drop(clipboard);
+        assert_eq!(backend.get(), None);
+    }
+
+    #[tokio::test]
+    async fn the_exit_guard_clears_only_our_value() {
+        let (mut clipboard, backend) = fake(Duration::from_secs(30));
+        let guard = clipboard.exit_guard();
+        clipboard.copy("s3cret".into(), true).unwrap();
+        guard.clear_now();
+        assert_eq!(backend.get(), None);
+
+        clipboard.copy("s3cret".into(), true).unwrap();
+        backend.set("copied elsewhere", false).unwrap();
+        guard.clear_now();
+        assert_eq!(backend.get().as_deref(), Some("copied elsewhere"));
+    }
+
+    #[tokio::test]
+    async fn the_exit_guard_clears_through_a_poisoned_lock() {
+        let (mut clipboard, backend) = fake(Duration::from_secs(30));
+        let guard = clipboard.exit_guard();
+        clipboard.copy("s3cret".into(), true).unwrap();
+        let pending = Arc::clone(&clipboard.pending);
+        let _ = std::thread::spawn(move || {
+            let _held = pending.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(clipboard.pending.is_poisoned());
+        guard.clear_now();
+        assert_eq!(backend.get(), None);
+    }
+
+    #[tokio::test]
+    async fn the_exit_guard_never_blocks_on_a_held_lock() {
+        let (mut clipboard, backend) = fake(Duration::from_secs(30));
+        let guard = clipboard.exit_guard();
+        clipboard.copy("s3cret".into(), true).unwrap();
+        // A panic can strike while this thread holds the lock; waiting on it from
+        // the panic hook would hang the process instead of letting it exit.
+        let _held = clipboard.pending.lock().unwrap();
+        guard.clear_now();
+        assert_eq!(backend.get().as_deref(), Some("s3cret"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_delayed_clear_runs_after_the_delay() {
+        let (mut clipboard, backend) = fake(Duration::from_secs(30));
+        clipboard.copy("s3cret".into(), true).unwrap();
+        tokio::time::sleep(Duration::from_secs(29)).await;
+        assert_eq!(backend.get().as_deref(), Some("s3cret"));
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        // The clear itself runs on the blocking pool.
+        for _ in 0..200 {
+            if backend.get().is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(backend.get(), None);
     }
 }

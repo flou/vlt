@@ -27,7 +27,7 @@ Every value shows as masked when a secret opens, including in the JSON and YAML 
 
 ## The clipboard forgets
 
-Copying a value is often safer than revealing it, but a clipboard keeps things long after you've forgotten them and clipboard managers keep history. vlt clears a copied value after 30 seconds, and again when it exits, but only if the clipboard still holds what vlt put there. That way it never wipes something you copied from elsewhere in the meantime. Paths, commands and URLs aren't sensitive and are left alone.
+Copying a value is often safer than revealing it, but a clipboard keeps things long after you've forgotten them and clipboard managers keep history. vlt clears a copied value after 30 seconds, and again when it exits, whether you quit, close the terminal window (SIGHUP), stop it with SIGTERM or SIGINT, or it fails or crashes, but only if the clipboard still holds what vlt put there. That way it never wipes something you copied from elsewhere in the meantime. Paths, commands and URLs aren't sensitive and are left alone.
 
 The delay is configurable (`clipboard_clear_secs`).
 

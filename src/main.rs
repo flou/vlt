@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use secrecy::SecretString;
 use vlt::app::{Action, App, Effect, Viewport};
 use vlt::cli::{Cli, Command as Cmd};
-use vlt::clipboard::Clipboard;
+use vlt::clipboard::{Clipboard, ExitGuard};
 use vlt::config::{self, Config};
 use vlt::index::crawler;
 use vlt::logging::{self, LogHandle};
@@ -359,6 +359,66 @@ fn draw(terminal: &mut DefaultTerminal, app: &App) -> std::io::Result<Viewport> 
     Ok(viewport)
 }
 
+/// Signals that end the session the way `q` does, so the terminal is restored and a
+/// pending secret is cleared from the clipboard. Closing the terminal window sends
+/// SIGHUP; without a handler vlt would die on the spot and leave the secret behind.
+/// In raw mode Ctrl-C is a key, so SIGINT only comes from `kill`.
+#[cfg(unix)]
+struct Signals {
+    hangup: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{SignalKind, signal};
+        Ok(Self {
+            hangup: signal(SignalKind::hangup())?,
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+        })
+    }
+
+    async fn recv(&mut self) {
+        tokio::select! {
+            _ = self.hangup.recv() => {}
+            _ = self.terminate.recv() => {}
+            _ = self.interrupt.recv() => {}
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct Signals;
+
+#[cfg(not(unix))]
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Self)
+    }
+
+    async fn recv(&mut self) {
+        // Console close and Ctrl-Break also arrive as Ctrl-C here.
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Clears a pending secret from the clipboard when anything panics, then runs the
+/// hook already in place (ratatui's, which restores the terminal). An unwinding
+/// panic on the UI task also drops the clipboard, but a panic elsewhere, or one that
+/// aborts, would not.
+fn clear_clipboard_on_panic(guard: ExitGuard) {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        guard.clear_now();
+        previous(info);
+    }));
+}
+
 /// How often to redraw when nothing happens, so time-based labels (token TTL,
 /// "indexed 3m ago") stay current without a frame on every tick.
 const CLOCK_EVERY: Duration = Duration::from_secs(1);
@@ -400,6 +460,8 @@ async fn run(
 ) -> anyhow::Result<()> {
     let (commands, events, stats) = Runtime::start_worker(&config);
     let clipboard = Clipboard::new(config.clipboard_clear());
+    clear_clipboard_on_panic(clipboard.exit_guard());
+    let mut signals = Signals::new().context("listening for signals")?;
     let mut rt = Runtime {
         config,
         commands,
@@ -439,6 +501,7 @@ async fn run(
             },
             Some(event) = rt.events.recv() => Action::Event(event),
             _ = tick.tick() => Action::Tick,
+            () = signals.recv() => break,
         };
         let is_tick = matches!(action, Action::Tick);
         let is_event = matches!(action, Action::Event(_));
@@ -461,7 +524,7 @@ async fn run(
             frames.mark();
         }
     }
-    rt.clipboard.clear_pending();
+    // Dropping `rt` clears the clipboard, on this path and on every early return.
     Ok(())
 }
 
@@ -492,5 +555,21 @@ mod tests {
         assert!(frames.due(now));
         frames.drawn(now);
         assert!(!frames.due(now));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hangup_and_terminate_signals_end_the_session() {
+        let mut signals = Signals::new().unwrap();
+        for signal in ["-HUP", "-TERM", "-INT"] {
+            let status = std::process::Command::new("kill")
+                .args([signal, &std::process::id().to_string()])
+                .status()
+                .unwrap();
+            assert!(status.success());
+            tokio::time::timeout(Duration::from_secs(5), signals.recv())
+                .await
+                .unwrap_or_else(|_| panic!("{signal} was not seen"));
+        }
     }
 }
