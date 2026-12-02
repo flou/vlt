@@ -27,7 +27,8 @@ pub fn default_dir() -> Option<PathBuf> {
     directories::ProjectDirs::from("", "", "vlt").map(|d| d.cache_dir().to_path_buf())
 }
 
-fn file_for(dir: &Path, profile: &str) -> PathBuf {
+/// The cache file of `profile` in `dir`, whether it exists or not.
+pub fn path(dir: &Path, profile: &str) -> PathBuf {
     let safe: String = profile
         .chars()
         .map(|c| {
@@ -41,20 +42,66 @@ fn file_for(dir: &Path, profile: &str) -> PathBuf {
     dir.join(format!("index-{safe}.json"))
 }
 
+/// What is saved for a profile, as [`inspect`] finds it.
+#[derive(Debug, PartialEq)]
+pub enum Saved {
+    Missing,
+    Found(Index),
+    /// Written for this other address, so not used.
+    OtherAddr(String),
+    /// Written by an older vlt, so not used.
+    OldFormat,
+    Unreadable(String),
+}
+
+/// The fields every format version has, read first so an older file is told
+/// apart from a broken one.
+#[derive(Deserialize)]
+struct Header {
+    version: u32,
+    addr: String,
+}
+
+/// Reads the saved index of `profile` and says whether it can be used for `addr`.
+pub fn inspect(dir: &Path, profile: &str, addr: &str) -> Saved {
+    let bytes = match fs::read(path(dir, profile)) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Saved::Missing,
+        Err(e) => return Saved::Unreadable(e.to_string()),
+    };
+    let header: Header = match serde_json::from_slice(&bytes) {
+        Ok(header) => header,
+        Err(e) => return Saved::Unreadable(e.to_string()),
+    };
+    if header.version != FORMAT_VERSION {
+        return Saved::OldFormat;
+    }
+    if header.addr != addr {
+        return Saved::OtherAddr(header.addr);
+    }
+    match serde_json::from_slice::<CacheFile>(&bytes) {
+        Ok(file) => Saved::Found(file.index),
+        Err(e) => Saved::Unreadable(e.to_string()),
+    }
+}
+
 /// Loads the cached index for `profile`, ignoring it if it was written for
 /// another address or an older format.
 pub fn load(dir: &Path, profile: &str, addr: &str) -> Option<Index> {
-    let bytes = fs::read(file_for(dir, profile)).ok()?;
-    let file: CacheFile = serde_json::from_slice(&bytes)
-        .map_err(|e| tracing::warn!("ignoring unreadable index cache: {e}"))
-        .ok()?;
-    (file.version == FORMAT_VERSION && file.addr == addr).then_some(file.index)
+    match inspect(dir, profile, addr) {
+        Saved::Found(index) => Some(index),
+        Saved::Unreadable(e) => {
+            tracing::warn!("ignoring unreadable index cache: {e}");
+            None
+        }
+        Saved::Missing | Saved::OtherAddr(_) | Saved::OldFormat => None,
+    }
 }
 
 /// Atomically writes the index cache with `0600` permissions.
 pub fn save(dir: &Path, profile: &str, addr: &str, index: &Index) -> io::Result<()> {
     fs::create_dir_all(dir)?;
-    let target = file_for(dir, profile);
+    let target = path(dir, profile);
     let tmp = target.with_extension("json.tmp");
     let json = serde_json::to_vec(&CacheFile {
         version: FORMAT_VERSION,
@@ -112,18 +159,33 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn inspect_tells_why_an_index_is_not_used() {
+        let dir = temp_dir("inspect");
+        assert_eq!(inspect(&dir, "p", "a"), Saved::Missing);
+        save(&dir, "p", "a", &sample()).unwrap();
+        assert_eq!(inspect(&dir, "p", "a"), Saved::Found(sample()));
+        assert_eq!(inspect(&dir, "p", "b"), Saved::OtherAddr("a".into()));
+        fs::write(path(&dir, "p"), r#"{"version":0,"addr":"a","old":[]}"#).unwrap();
+        assert_eq!(inspect(&dir, "p", "a"), Saved::OldFormat);
+        fs::write(path(&dir, "p"), "not json").unwrap();
+        assert!(matches!(inspect(&dir, "p", "a"), Saved::Unreadable(_)));
+        assert_eq!(load(&dir, "p", "a"), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn cache_file_is_private() {
         use std::os::unix::fs::PermissionsExt;
         let dir = temp_dir("perms");
         save(&dir, "p/../x", "a", &sample()).unwrap();
-        let mode = fs::metadata(file_for(&dir, "p/../x"))
+        let mode = fs::metadata(path(&dir, "p/../x"))
             .unwrap()
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
-        assert!(file_for(&dir, "p/../x").starts_with(&dir));
+        assert!(path(&dir, "p/../x").starts_with(&dir));
         let _ = fs::remove_dir_all(dir);
     }
 }

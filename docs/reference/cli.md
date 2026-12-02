@@ -17,7 +17,7 @@ The options apply to every command and can come before or after it (`vlt -p prod
 | `--config <PATH>` | Config file to read instead of the default. A missing file is an error here, unlike the default path. |
 | `--path <MOUNT/DIR>` | Confine the session to this subtree of the starting profile, e.g. `secrets/apps/dev/`. The first segment is the mount. vlt crawls only this subtree (in place of discovery or the profile's `roots`), and refuses to read, preview or browse anything outside it, including paths typed at the `:` prompt. Repeat the option for several subtrees. `.` and `..` segments are an error. Other profiles are not confined. The header shows the scope after `path:`. |
 | `--no-cache` | Ignore the saved index at startup and crawl from scratch. The new index is still saved. |
-| `--offline` | Use the saved index as it is, however old: no crawl at startup or every `refresh_secs`, only when you press `^R`. The bottom line shows `offline (^R)`. Without a saved index for the profile, vlt crawls as usual. Opening a secret still reads it from Vault. With `ls`, prints the saved index instead of crawling, and fails when there is none. Can't be combined with `--no-cache`. |
+| `--offline` | Use the saved index as it is, however old: no crawl at startup or every `refresh_secs`, only when you press `^R`. The bottom line shows `offline (^R)`. Without a saved index for the profile, vlt crawls as usual. Opening a secret still reads it from Vault. With `ls`, prints the saved index instead of crawling, and fails when there is none. Can't be combined with `--no-cache`. `vlt check` tells whether there is a saved index. |
 | `-h`, `--help` | Print help. |
 | `-V`, `--version` | Print the version. |
 
@@ -39,10 +39,11 @@ Prints one line per step and stops at the first that fails:
 
 1. `config`: the config file read, or `none`.
 2. `profile`: the starting profile, its address and namespace.
-3. `token`: where the token came from (`token_file`, `VAULT_TOKEN`, the token helper or `~/.vault-token`; see [Token lookup](configuration.md#token-lookup)). The token itself is never printed.
-4. `account`: the token's display name and remaining TTL, from `lookup-self`.
-5. `server`: Vault or OpenBao and its version, from `seal-status`, and the web UI links vlt builds for it (`kv` or `legacy`). An unknown server does not fail the check.
-6. `mounts` and `crawl`: the KV v2 mounts the token sees and the number of starting points of a crawl; or, for a profile with `roots`, those roots.
+3. `index`: the saved index the TUI would start from, read from disk only: how many secrets and how old, or why there is none (`none saved`, or `ignored` when it was saved for another address, by an older vlt, or can't be read), with the file's path. It never fails the check.
+4. `token`: where the token came from (`token_file`, `VAULT_TOKEN`, the token helper or `~/.vault-token`; see [Token lookup](configuration.md#token-lookup)). The token itself is never printed.
+5. `account`: the token's display name and remaining TTL, from `lookup-self`.
+6. `server`: Vault or OpenBao and its version, from `seal-status`, and the web UI links vlt builds for it (`kv` or `legacy`). An unknown server does not fail the check.
+7. `mounts` and `crawl`: the KV v2 mounts the token sees and the number of starting points of a crawl; or, for a profile with `roots`, those roots.
 
 It sends no `LIST` and reads no secret: see [Vault requests](vault-requests.md#how-often).
 

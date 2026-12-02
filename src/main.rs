@@ -67,7 +67,13 @@ async fn main() -> anyhow::Result<()> {
         Cmd::Open { target } => open(&config, target).await,
         Cmd::Check => {
             let found = config::find_token(config.profile());
-            let verdict = check::run(&config, found, &mut std::io::stdout()).await?;
+            let verdict = check::run(
+                &config,
+                found,
+                cache::default_dir().as_deref(),
+                &mut std::io::stdout(),
+            )
+            .await?;
             std::process::exit(verdict.exit_code());
         }
         Cmd::Run => {

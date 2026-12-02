@@ -9,6 +9,16 @@ use ratatui::widgets::Paragraph;
 use super::{DIM, match_style};
 use crate::input::Input;
 
+/// `path` with the home directory written `~`.
+pub fn tilde(path: &std::path::Path) -> String {
+    std::env::var_os("HOME")
+        .and_then(|home| path.strip_prefix(home).ok())
+        .map_or_else(
+            || path.display().to_string(),
+            |rest| format!("~/{}", rest.display()),
+        )
+}
+
 pub fn ago(d: Duration) -> String {
     match d.as_secs() {
         0..10 => "just now".into(),

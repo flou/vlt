@@ -1,9 +1,14 @@
 //! `vlt check` against a fake Vault (wiremock).
 
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
 use secrecy::SecretString;
 use serde_json::json;
+use vlt::cache;
 use vlt::check::{self, Verdict};
 use vlt::config::{self, FileConfig, FoundToken, TokenSource};
+use vlt::index::{Index, SecretEntry};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -23,10 +28,26 @@ async fn get(server: &MockServer, url: &str, code: u16, body: serde_json::Value)
 }
 
 async fn report(server: &MockServer, found: FoundToken) -> (Verdict, String) {
+    report_with_cache(server, found, None).await
+}
+
+async fn report_with_cache(
+    server: &MockServer,
+    found: FoundToken,
+    cache_dir: Option<&Path>,
+) -> (Verdict, String) {
     let config = config::resolve(FileConfig::default(), None, Some(&server.uri()), None).unwrap();
     let mut out = Vec::new();
-    let verdict = check::run(&config, found, &mut out).await.unwrap();
+    let verdict = check::run(&config, found, cache_dir, &mut out)
+        .await
+        .unwrap();
     (verdict, String::from_utf8(out).unwrap())
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("vlt-check-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    dir
 }
 
 #[tokio::test]
@@ -131,4 +152,43 @@ async fn forbidden_mounts_suggest_roots() {
     );
     assert!(out.contains("mounts   FAIL permission denied"), "{out}");
     assert!(out.contains("`roots`"), "{out}");
+}
+
+#[tokio::test]
+async fn reports_the_saved_index_without_changing_the_verdict() {
+    let server = MockServer::start().await;
+    let dir = temp_dir("index");
+    let config = config::resolve(FileConfig::default(), None, Some(&server.uri()), None).unwrap();
+    let profile = config.profile();
+
+    let (verdict, out) = report_with_cache(&server, token(None), Some(&dir)).await;
+    assert_eq!(verdict, Verdict::Unusable);
+    assert!(
+        out.contains("index    none saved: the next start crawls"),
+        "{out}"
+    );
+
+    let index = Index {
+        mounts: vec!["secret".into()],
+        entries: vec![SecretEntry {
+            mount: "secret".into(),
+            path: "app/db".into(),
+        }],
+        unlisted: vec![],
+        indexed_at: Some(SystemTime::now()),
+    };
+    cache::save(&dir, &profile.cache_name(), &profile.addr, &index).unwrap();
+    let (verdict, out) = report_with_cache(&server, token(None), Some(&dir)).await;
+    assert_eq!(verdict, Verdict::Unusable);
+    assert!(out.contains("index    1 secrets, built just now"), "{out}");
+    // Read from disk only.
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    cache::save(&dir, &profile.cache_name(), "https://other.example", &index).unwrap();
+    let (_, out) = report_with_cache(&server, token(None), Some(&dir)).await;
+    assert!(
+        out.contains("index    ignored: saved for https://other.example"),
+        "{out}"
+    );
+    let _ = std::fs::remove_dir_all(dir);
 }

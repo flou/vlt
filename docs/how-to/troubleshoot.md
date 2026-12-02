@@ -35,7 +35,7 @@ The address is wrong, the VPN is down or the certificate is not trusted. Check w
 - Your profile may set `roots` that don't cover it.
 
 **The index looks wrong or stale after a config change.**
-Start once with `vlt --no-cache` to ignore the saved index, or press `^R`.
+Start once with `vlt --no-cache` to ignore the saved index, or press `^R`. `vlt check` shows the saved index's size and age, and why it is ignored if it is.
 
 **`Already indexing…`**
 A crawl is running. Wait for the bottom line to show the count.

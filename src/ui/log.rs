@@ -74,7 +74,7 @@ pub fn body(app: &App, width: usize) -> Vec<Line<'static>> {
         "log file",
         app.log_path
             .as_deref()
-            .map_or_else(|| "(none)".to_owned(), tilde),
+            .map_or_else(|| "(none)".to_owned(), text::tilde),
     ));
     let index = &app.index;
     lines.push(kv(
@@ -170,15 +170,6 @@ fn kv(key: &str, value: String) -> Line<'static> {
 }
 
 /// `$HOME/x` as `~/x`, so the path fits.
-fn tilde(path: &std::path::Path) -> String {
-    std::env::var_os("HOME")
-        .and_then(|home| path.strip_prefix(home).ok())
-        .map_or_else(
-            || path.display().to_string(),
-            |rest| format!("~/{}", rest.display()),
-        )
-}
-
 /// A ring line is `   1.234s LEVEL message`; colour it by its level.
 fn log_style(line: &str) -> Style {
     match line.get(10..15).unwrap_or("").trim() {

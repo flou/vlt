@@ -3,9 +3,12 @@
 //! nothing else, so it reads no secret and leaves no data read in the audit log.
 
 use std::io::Write;
+use std::path::Path;
+use std::time::SystemTime;
 
 use secrecy::SecretString;
 
+use crate::cache::{self, Saved};
 use crate::config::{Config, FoundToken};
 use crate::index::crawler;
 use crate::share::WebUi;
@@ -34,10 +37,12 @@ impl Verdict {
 }
 
 /// Runs the check of the active profile, writing a report line per step to `out`.
-/// The token itself is never written.
+/// The token itself is never written. `cache_dir` is where the saved index is
+/// looked for; what is found there never changes the verdict.
 pub async fn run(
     config: &Config,
     found: FoundToken,
+    cache_dir: Option<&Path>,
     out: &mut impl Write,
 ) -> std::io::Result<Verdict> {
     let profile = config.profile();
@@ -51,6 +56,7 @@ pub async fn run(
         .map(|ns| format!(" (namespace {ns})"))
         .unwrap_or_default();
     writeln!(out, "profile  {} at {}{ns}", profile.name, profile.addr)?;
+    writeln!(out, "index    {}", saved_index(config, cache_dir))?;
 
     let Some(token) = found.token else {
         writeln!(out, "token    FAIL none from {}", found.source)?;
@@ -127,6 +133,34 @@ pub async fn run(
             }
             Ok(Verdict::Failed)
         }
+    }
+}
+
+/// What the TUI would start from: the saved index, its size and age, or why there
+/// is none. Reads the file only; sends nothing.
+fn saved_index(config: &Config, cache_dir: Option<&Path>) -> String {
+    let Some(dir) = cache_dir else {
+        return "no cache directory".to_owned();
+    };
+    let profile = config.profile();
+    let name = profile.cache_name();
+    let file = text::tilde(&cache::path(dir, &name));
+    match cache::inspect(dir, &name, &profile.addr) {
+        Saved::Found(index) => {
+            let age = index
+                .indexed_at
+                .and_then(|t| SystemTime::now().duration_since(t).ok())
+                .unwrap_or_default();
+            format!(
+                "{} secrets, built {} ({file})",
+                index.entries.len(),
+                text::ago(age)
+            )
+        }
+        Saved::Missing => format!("none saved: the next start crawls ({file})"),
+        Saved::OtherAddr(addr) => format!("ignored: saved for {addr} ({file})"),
+        Saved::OldFormat => format!("ignored: older format ({file})"),
+        Saved::Unreadable(e) => format!("ignored: unreadable, {e} ({file})"),
     }
 }
 
