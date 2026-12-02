@@ -422,6 +422,20 @@ impl App {
 
     /// Fetch the previewed secret's metadata once the cursor has rested on it.
     fn preview_fetch(&mut self, now: Instant) -> Vec<Effect> {
+        // An open secret shows its metadata under the fields: the user chose this
+        // secret, so there is no hover delay to wait out.
+        if let Some(detail) = self.detail.as_ref().filter(|_| self.mode == Mode::Detail) {
+            let entry = &detail.entry;
+            if matches!(detail.state, DetailState::Loaded(_))
+                && !self.metadata.contains_key(entry)
+                && !self.meta_pending.contains(entry)
+            {
+                let entry = entry.clone();
+                self.meta_pending.insert(entry.clone());
+                return vec![Effect::Send(Command::ReadMetadata(entry))];
+            }
+            return Vec::new();
+        }
         let Some(entry) = self.preview_entry() else {
             self.hover = None;
             return Vec::new();
@@ -1219,6 +1233,18 @@ mod tests {
         app.update(key(KeyCode::Esc));
         assert_eq!(app.mode, Mode::Detail, "esc leaves the view first");
         assert_eq!(app.detail.as_ref().unwrap().view, None);
+    }
+
+    #[test]
+    fn an_open_secret_fetches_its_metadata_at_once_and_only_once() {
+        let mut app = open_secret(&[("USER", "u")]);
+        let entry = app.detail.as_ref().unwrap().entry.clone();
+        let now = Instant::now();
+        assert!(matches!(
+            app.preview_fetch(now).as_slice(),
+            [Effect::Send(Command::ReadMetadata(e))] if *e == entry
+        ));
+        assert!(app.preview_fetch(now).is_empty(), "pending, not resent");
     }
 
     #[test]

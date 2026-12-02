@@ -2,7 +2,7 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
+use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table, TableState};
 use secrecy::ExposeSecret;
 
 use super::{DIM, SELECTED, VALUE, accent, text};
@@ -84,6 +84,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
         return body.height as usize;
     }
     let key_width = key_column_width(data.fields.iter().map(|(k, _)| k.as_str()));
+    let mut table_rows = 0u16;
     let rows: Vec<Row> = data
         .fields
         .iter()
@@ -94,6 +95,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
             } else {
                 (Text::from(Line::styled(MASK, DIM)), 1)
             };
+            table_rows = table_rows.saturating_add(height);
             Row::new([
                 Cell::from(Span::styled(key.clone(), Style::new().fg(accent()))),
                 Cell::from(value),
@@ -104,11 +106,36 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     let table = Table::new(rows, [Constraint::Length(key_width), Constraint::Fill(1)])
         .row_highlight_style(SELECTED)
         .highlight_symbol(Line::styled("▌ ", Style::new().fg(accent())));
-    let height = body.height as usize;
+    // The metadata (versions, custom metadata) goes under the fields when it has
+    // loaded and there is room left below them.
+    let meta_lines = match app.metadata.get(&detail.entry) {
+        Some(Ok(meta)) => super::preview::meta_lines(meta),
+        _ => Vec::new(),
+    };
+    let spare = body.height.saturating_sub(table_rows + 1);
+    let meta_height = if spare >= 4 {
+        (meta_lines.len() as u16).min(spare)
+    } else {
+        0
+    };
+    let [table_area, meta_area] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(meta_height)]).areas(body);
+    let height = table_area.height as usize;
     let mut state = TableState::default()
         .with_offset(detail.table.offset(data.fields.len(), height))
         .with_selected(detail.table.selected());
-    f.render_stateful_widget(table, body, &mut state);
+    f.render_stateful_widget(table, table_area, &mut state);
+    if meta_height > 0 {
+        f.render_widget(
+            Paragraph::new(meta_lines).block(
+                Block::new()
+                    .borders(Borders::TOP)
+                    .border_style(DIM)
+                    .title(Span::styled(" metadata ", DIM)),
+            ),
+            meta_area,
+        );
+    }
     height
 }
 

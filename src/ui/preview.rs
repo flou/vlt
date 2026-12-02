@@ -134,7 +134,7 @@ fn content(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn meta_lines(meta: &SecretMeta) -> Vec<Line<'static>> {
+pub(super) fn meta_lines(meta: &SecretMeta) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     let mut version = String::from(" ");
     if let Some(v) = meta.current_version {

@@ -11,7 +11,7 @@ vlt sends only `GET` and `LIST` requests, all under `/v1/`, with the headers `X-
 | `GET sys/internal/ui/mounts` | each crawl, unless `roots` is set | none beyond a valid token; vlt keeps the KV v2 mounts | no |
 | `GET sys/internal/ui/resultant-acl` | each crawl, unless `roots` is set | granted by the `default` policy; optional (the crawl falls back to mount roots) | no |
 | `LIST <mount>/metadata/<dir>` | once per directory per crawl | `list` | no |
-| `GET <mount>/metadata/<path>` | preview, after the cursor rests on a secret for 300 ms | `read` on the metadata path | no |
+| `GET <mount>/metadata/<path>` | preview, after the cursor rests on a secret for 300 ms; and right after a secret opens, for the metadata shown under its fields | `read` on the metadata path | no |
 | `GET <mount>/data/<path>` | opening a secret | `read` on the data path | **yes** |
 
 ## How often
@@ -23,7 +23,7 @@ vlt sends only `GET` and `LIST` requests, all under `/v1/`, with the headers `X-
 | Background refresh | a crawl every `refresh_secs` (default 4 h) |
 | Searching, scrolling, browsing | none |
 | Preview (on at start, `v` toggles; `preview = false` starts it closed) | one metadata `GET` per secret the cursor rests on; repeated visits use the copy already fetched until the next `^R` |
-| Opening a secret | one data `GET` |
+| Opening a secret | one data `GET`, then one metadata `GET` (skipped when it is already fetched) |
 | Copying a path, command or URL | none |
 | `vlt check` | `lookup-self`, `seal-status`, then `mounts` and `resultant-acl` unless the profile has `roots`; no `LIST` |
 | `vlt open` | `seal-status`, sent without a token, unless the profile sets `web_ui` |
