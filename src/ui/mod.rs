@@ -468,6 +468,32 @@ mod tests {
     }
 
     #[test]
+    fn the_directory_preview_lists_what_is_inside() {
+        use crate::index::SecretEntry;
+        let mut app = app();
+        app.preview = true;
+        app.mode = Mode::Browse;
+        app.index = std::sync::Arc::new(Index {
+            mounts: vec!["secret".into()],
+            entries: ["app/db", "app/sub/key", "app/token"]
+                .map(|path| SecretEntry {
+                    mount: "secret".into(),
+                    path: path.into(),
+                })
+                .into(),
+            ..Index::default()
+        });
+        app.browse.mount = Some("secret".into());
+        app.browse.nodes = app.index.children(Some("secret"), "");
+        app.browse.state.select(Some(0));
+        let buf = render(&app);
+        let text: Vec<String> = (0..20).map(|y| row(&buf, y)).collect();
+        for want in ["directory · 3 secrets below", "▸ sub/", "db", "token"] {
+            assert!(text.iter().any(|l| l.contains(want)), "{want}: {text:#?}");
+        }
+    }
+
+    #[test]
     fn browse_draws_the_right_window_deep_in_a_long_list() {
         let mut app = app();
         app.mode = Mode::Browse;

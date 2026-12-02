@@ -15,6 +15,7 @@ use crate::vault::{SecretMeta, VaultError};
 /// Panes narrower than this go below the list instead of beside it.
 const SIDE_BY_SIDE: u16 = 90;
 const VERSIONS_SHOWN: usize = 8;
+const CHILDREN_SHOWN: usize = 12;
 
 /// Draws the preview in part of `area` when it is on; returns what is left for the list.
 pub fn split(f: &mut Frame, area: Rect, app: &App) -> Rect {
@@ -111,6 +112,25 @@ fn content(app: &App) -> Vec<Line<'static>> {
         " {kind} · {below} secret{} below",
         if below == 1 { "" } else { "s" }
     )));
+    // What is directly inside, from the index: no request, so scrolling stays free.
+    let children = app.index.children(Some(&mount), &dir);
+    if !children.is_empty() {
+        lines.push(Line::raw(""));
+    }
+    for child in children.iter().take(CHILDREN_SHOWN) {
+        let line = match child.kind {
+            NodeKind::Secret => Line::raw(format!("   {}", child.name)),
+            NodeKind::Dir => {
+                Line::styled(format!(" ▸ {}/", child.name), Style::new().fg(Color::Blue))
+            }
+            NodeKind::Unlisted => Line::styled(format!(" ▸ {}/ (not listable)", child.name), DIM),
+        };
+        lines.push(line);
+    }
+    let more = children.len().saturating_sub(CHILDREN_SHOWN);
+    if more > 0 {
+        lines.push(Line::styled(format!("   … {more} more"), DIM));
+    }
     lines
 }
 
