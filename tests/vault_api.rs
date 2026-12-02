@@ -1,6 +1,7 @@
 //! Client and crawler against a fake Vault (wiremock).
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
@@ -187,6 +188,198 @@ async fn crawl_aborts_on_bad_token() {
         .await
         .unwrap_err();
     assert_eq!(err, VaultError::Unauthenticated);
+}
+
+fn plan_at(dir: &str) -> Plan {
+    Plan {
+        mounts: vec!["secrets".into()],
+        seeds: vec![DirRef {
+            mount: "secrets".into(),
+            dir: dir.into(),
+        }],
+    }
+}
+
+/// `secrets/` holds `app/` (two secrets) and `other/` (one).
+async fn small_tree(server: &MockServer) {
+    list(server, "/v1/secrets/metadata", &["app/", "other/"]).await;
+    list(server, "/v1/secrets/metadata/app", &["db", "api"]).await;
+    list(server, "/v1/secrets/metadata/other", &["x"]).await;
+}
+
+/// Answers `LIST url` with `code` `times` times (all of them if `None`),
+/// ahead of any normal mock for the same path.
+async fn failing(
+    server: &MockServer,
+    url: &str,
+    code: u16,
+    retry_after: Option<&str>,
+    times: Option<u64>,
+) {
+    let mut resp =
+        ResponseTemplate::new(code).set_body_json(json!({"errors": ["try again later"]}));
+    if let Some(secs) = retry_after {
+        resp = resp.insert_header("Retry-After", secs);
+    }
+    let mock = Mock::given(method("LIST"))
+        .and(path(url))
+        .respond_with(resp)
+        .with_priority(1);
+    match times {
+        Some(n) => mock.up_to_n_times(n).mount(server).await,
+        None => mock.mount(server).await,
+    }
+}
+
+fn list_requests_to(requests: &[wiremock::Request], url: &str) -> usize {
+    requests
+        .iter()
+        .filter(|r| r.method.as_str() == "LIST" && r.url.path() == url)
+        .count()
+}
+
+#[tokio::test]
+async fn client_marks_429_and_5xx_as_transient() {
+    let server = MockServer::start().await;
+    failing(&server, "/v1/secrets/metadata/busy", 429, Some("7"), None).await;
+    failing(&server, "/v1/secrets/metadata/sealed", 503, None, None).await;
+    failing(&server, "/v1/secrets/metadata/bad", 400, Some("7"), None).await;
+    let c = client(&server);
+    assert_eq!(
+        c.list("secrets", "busy/").await.unwrap_err(),
+        VaultError::Transient {
+            status: 429,
+            message: "try again later".into(),
+            retry_after: Some(Duration::from_secs(7)),
+        }
+    );
+    let err = c.list("secrets", "sealed/").await.unwrap_err();
+    assert!(err.is_transient(), "{err:?}");
+    assert_eq!(err.to_string(), "vault returned 503: try again later");
+    let err = c.list("secrets", "bad/").await.unwrap_err();
+    assert!(!err.is_transient(), "{err:?}");
+}
+
+#[tokio::test]
+async fn crawl_retries_a_transient_503() {
+    let server = MockServer::start().await;
+    small_tree(&server).await;
+    failing(&server, "/v1/secrets/metadata/app", 503, None, Some(1)).await;
+    let index = crawler::crawl(client(&server), plan_at(""), Limits::concurrency(2), |_| {})
+        .await
+        .unwrap();
+    let paths: Vec<_> = index.entries.iter().map(SecretEntry::full_path).collect();
+    assert_eq!(
+        paths,
+        ["secrets/app/api", "secrets/app/db", "secrets/other/x"]
+    );
+    assert!(index.unlisted.is_empty());
+}
+
+#[tokio::test]
+async fn crawl_fails_on_a_persistent_503() {
+    let server = MockServer::start().await;
+    small_tree(&server).await;
+    failing(&server, "/v1/secrets/metadata/app", 503, None, None).await;
+    let err = crawler::crawl(client(&server), plan_at(""), Limits::concurrency(2), |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::Transient { status: 503, .. }),
+        "{err:?}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        list_requests_to(&requests, "/v1/secrets/metadata/app"),
+        4,
+        "one try and three retries"
+    );
+}
+
+#[tokio::test]
+async fn crawl_retries_a_429_after_retry_after() {
+    let server = MockServer::start().await;
+    small_tree(&server).await;
+    failing(&server, "/v1/secrets/metadata/app", 429, Some("1"), Some(1)).await;
+    let started = std::time::Instant::now();
+    let index = crawler::crawl(client(&server), plan_at(""), Limits::concurrency(2), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(index.entries.len(), 3);
+    assert!(index.unlisted.is_empty());
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "retried after only {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn crawl_fails_on_a_persistent_429() {
+    let server = MockServer::start().await;
+    small_tree(&server).await;
+    failing(&server, "/v1/secrets/metadata/other", 429, Some("0"), None).await;
+    let err = crawler::crawl(client(&server), plan_at(""), Limits::concurrency(2), |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::Transient { status: 429, .. }),
+        "{err:?}"
+    );
+}
+
+/// Only a 403 means "you may not list this"; any other failure would drop
+/// the directory's secrets from the saved index for no good reason.
+#[tokio::test]
+async fn crawl_fails_on_an_unexpected_status() {
+    let server = MockServer::start().await;
+    small_tree(&server).await;
+    failing(&server, "/v1/secrets/metadata/app", 400, None, None).await;
+    let err = crawler::crawl(client(&server), plan_at(""), Limits::concurrency(2), |_| {})
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::Other { status: 400, .. }),
+        "{err:?}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        list_requests_to(&requests, "/v1/secrets/metadata/app"),
+        1,
+        "not retried"
+    );
+}
+
+#[tokio::test]
+async fn discover_fails_when_the_acl_stays_unavailable() {
+    let server = MockServer::start().await;
+    vault_tree(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/sys/internal/ui/resultant-acl"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let err = crawler::discover(&client(&server)).await.unwrap_err();
+    assert!(
+        matches!(err, VaultError::Transient { status: 503, .. }),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn discover_retries_a_transient_acl_failure() {
+    let server = MockServer::start().await;
+    vault_tree(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/sys/internal/ui/resultant-acl"))
+        .respond_with(ResponseTemplate::new(502))
+        .with_priority(1)
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    let plan = crawler::discover(&client(&server)).await.unwrap();
+    assert_eq!(plan.seeds.len(), 2, "the ACL seed is kept");
 }
 
 #[tokio::test]

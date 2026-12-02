@@ -39,8 +39,9 @@ Press `L` to see these counts per endpoint for the current profile.
 | 401, or 403 on `lookup-self` | `no valid token` | stops the crawl |
 | 403 | `permission denied` | the directory shows as `⊘ no list permission`, or the secret can't be opened |
 | 404, or a soft-deleted current version | `not found` | the secret is removed from the index |
+| 429, 500, 502, 503, 504 | `vault returned <status>: <message>` | the crawl retries the request up to three times, honouring `Retry-After` (at most 30 s), then stops; the previous index is kept |
 | connection failure | `vault unreachable` | stops the crawl |
 | 3xx redirect | `vault redirected to <origin>` | stops the crawl; vlt never follows redirects |
-| anything else | `vault returned <status>: <message>` | |
+| anything else | `vault returned <status>: <message>` | stops the crawl |
 
 vlt refuses, without sending anything, a path with a `.` or `..` segment or a control character (a tab or newline, say, from a `%09` in a pasted link): such a request would reach a different path than the one shown. It shows `invalid path`, and the crawler skips listed keys like that.

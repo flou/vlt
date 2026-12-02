@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
+use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 use tokio::time::{Interval, MissedTickBehavior};
 
@@ -35,13 +36,57 @@ impl Limits {
         }
     }
 
-    /// Spaces request starts `1/per_sec` apart. A late tick does not cause a
-    /// burst to catch up: the rate is a ceiling, not a target.
-    fn pacer(&self) -> Option<Interval> {
-        let per_sec = self.per_sec.filter(|&n| n > 0)?;
-        let mut pacer = tokio::time::interval(Duration::from_secs(1) / per_sec);
-        pacer.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        Some(pacer)
+    fn pacer(&self) -> Pacer {
+        Pacer(self.per_sec.filter(|&n| n > 0).map(|per_sec| {
+            let mut interval = tokio::time::interval(Duration::from_secs(1) / per_sec);
+            interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            Arc::new(Mutex::new(interval))
+        }))
+    }
+}
+
+/// Spaces request starts `1/per_sec` apart, shared by every task of a crawl so
+/// that retries count against the same rate. A late tick does not cause a
+/// burst to catch up: the rate is a ceiling, not a target.
+#[derive(Clone, Default)]
+struct Pacer(Option<Arc<Mutex<Interval>>>);
+
+impl Pacer {
+    async fn wait(&self) {
+        if let Some(interval) = &self.0 {
+            interval.lock().await.tick().await;
+        }
+    }
+}
+
+/// Retries after a transient error (429 or 5xx), before giving up.
+const RETRIES: u32 = 3;
+/// Pause before the first retry, doubled for each one after.
+const BACKOFF: Duration = Duration::from_millis(250);
+/// Longest `Retry-After` vlt will wait for.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// Run `op`, retrying transient errors with exponential backoff, or after the
+/// server's `Retry-After` when that is longer. Every attempt waits its turn on
+/// `pacer`.
+async fn with_retry<T, F, Fut>(pacer: &Pacer, mut op: F) -> Result<T, VaultError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, VaultError>>,
+{
+    let mut attempt = 0;
+    loop {
+        pacer.wait().await;
+        match op().await {
+            Err(VaultError::Transient { retry_after, .. }) if attempt < RETRIES => {
+                let backoff = BACKOFF * 2u32.pow(attempt);
+                let pause = retry_after.map_or(backoff, |r| r.min(MAX_RETRY_AFTER).max(backoff));
+                attempt += 1;
+                tracing::debug!("transient error, retry {attempt}/{RETRIES} in {pause:?}");
+                tokio::time::sleep(pause).await;
+            }
+            result => return result,
+        }
     }
 }
 
@@ -81,7 +126,8 @@ pub fn plan_from_roots(roots: &[String]) -> Plan {
 /// a token that cannot list `secrets/` but can list `secrets/team/x/` still
 /// finds its secrets.
 pub async fn discover(client: &VaultClient) -> Result<Plan, VaultError> {
-    let mounts = client.list_kv_mounts().await?;
+    let no_pacing = Pacer::default();
+    let mounts = with_retry(&no_pacing, || client.list_kv_mounts()).await?;
     let mut seeds: Vec<DirRef> = mounts
         .iter()
         .map(|m| DirRef {
@@ -89,9 +135,11 @@ pub async fn discover(client: &VaultClient) -> Result<Plan, VaultError> {
             dir: String::new(),
         })
         .collect();
-    match client.resultant_acl().await {
+    match with_retry(&no_pacing, || client.resultant_acl()).await {
         Ok(acl) => seeds.extend(seeds_from_acl(&acl, &mounts)),
-        Err(e) if e.is_fatal() => return Err(e),
+        // Falling back to mount roots would lose the ACL's starting points
+        // for a restricted token, and with them part of the index.
+        Err(e) if e.is_fatal() || e.is_transient() => return Err(e),
         Err(e) => tracing::info!("resultant ACL unavailable ({e}); crawling mount roots only"),
     }
     seeds.sort();
@@ -159,8 +207,10 @@ pub fn seeds_from_acl(acl: &Value, mounts: &[String]) -> Vec<DirRef> {
 }
 
 /// Breadth-first crawl from `plan.seeds`, within `limits`, each directory
-/// listed once. Directories that cannot be listed are recorded in
-/// `Index::unlisted`; fatal errors (bad token, server down) abort.
+/// listed once. A directory the token may not list (403) is recorded in
+/// `Index::unlisted`. Transient errors (429, 5xx) are retried; any error left
+/// after that fails the whole crawl, so the caller keeps its previous index
+/// rather than replacing it with one that silently lacks whole subtrees.
 pub async fn crawl(
     client: Arc<VaultClient>,
     plan: Plan,
@@ -173,7 +223,7 @@ pub async fn crawl(
     let mut unlisted = Vec::new();
     let mut tasks = JoinSet::new();
     let mut progress = Progress::default();
-    let mut pacer = limits.pacer();
+    let pacer = limits.pacer();
 
     loop {
         while tasks.len() < limits.concurrency.max(1) {
@@ -183,12 +233,10 @@ pub async fn crawl(
             if !visited.insert(dir.clone()) {
                 continue;
             }
-            if let Some(pacer) = &mut pacer {
-                pacer.tick().await;
-            }
             let client = Arc::clone(&client);
+            let pacer = pacer.clone();
             tasks.spawn(async move {
-                let result = client.list(&dir.mount, &dir.dir).await;
+                let result = with_retry(&pacer, || client.list(&dir.mount, &dir.dir)).await;
                 (dir, result)
             });
         }
@@ -224,11 +272,11 @@ pub async fn crawl(
                     }
                 }
             }
-            Err(e) if e.is_fatal() => return Err(e),
-            Err(e) => {
-                tracing::debug!(dir = %dir.full_path(), "not listable: {e}");
+            Err(VaultError::Forbidden) => {
+                tracing::debug!(dir = %dir.full_path(), "not listable: permission denied");
                 unlisted.push(dir);
             }
+            Err(e) => return Err(e),
         }
         on_progress(progress);
     }

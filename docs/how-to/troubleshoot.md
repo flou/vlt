@@ -44,7 +44,10 @@ Start once with `vlt --no-cache` to ignore the saved index, or press `^R`. `vlt 
 A crawl is running. Wait for the bottom line to show the count.
 
 **`Indexing failed: …`**
-Press `L` to see which request failed.
+Press `L` to see which request failed. The previous index is kept, so search still works.
+
+**`Indexing failed: vault returned 503: …`** or **`… 429: …`**
+Vault was sealed, on a standby node, overloaded, or applied a rate limit quota, and still was after three retries. Press `^R` once it recovers. For a `429`, lower `max_requests_per_sec` for the profile.
 
 **`Secret no longer exists; removed from the index`**
 It was deleted (or its current version was soft-deleted) since the last crawl. vlt removed it.

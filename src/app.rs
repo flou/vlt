@@ -2132,6 +2132,26 @@ mod tests {
     }
 
     #[test]
+    fn failed_crawl_keeps_the_index_and_cache() {
+        let mut app = app();
+        let before = app.index.entries.len();
+        app.crawl = CrawlState::Running(Progress::default());
+        let effects = app.update(Action::Event(AppEvent::CrawlDone(Err(
+            VaultError::Transient {
+                status: 503,
+                message: "Vault is sealed".into(),
+                retry_after: None,
+            },
+        ))));
+        assert!(effects.is_empty(), "nothing saved: {effects:?}");
+        assert_eq!(app.index.entries.len(), before);
+        assert_eq!(
+            app.flash.as_ref().unwrap().text,
+            "Indexing failed: vault returned 503: Vault is sealed"
+        );
+    }
+
+    #[test]
     fn auto_refresh_only_when_due_and_token_valid() {
         let mut app = app();
         app.last_crawl = Some(Instant::now());

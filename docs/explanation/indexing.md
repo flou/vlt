@@ -26,7 +26,8 @@ From the starting points, vlt walks the tree breadth-first, with `LIST <mount>/m
 - each directory is listed once, even when starting points overlap;
 - at most `concurrency` requests (default 6) are in flight, which keeps the crawl fast without flooding Vault, and `max_requests_per_sec` (default 20) caps how many start each second;
 - a directory that returns `permission denied` is kept as *unlisted* and shown as `⊘ no list permission`, so you can see the gap instead of wondering why something is missing;
-- a fatal error (invalid token, server unreachable) stops the crawl and the previous index stays in place.
+- a `429` (rate limit quota) or a `5xx` (a sealed, standby or overloaded node) is retried up to three times, after 250 ms, 500 ms and 1 s, or after the server's `Retry-After` when that is longer (at most 30 s);
+- any other error, including one that outlasts the retries, stops the crawl and the previous index stays in place, on screen and on disk. A partial index would silently drop every secret under the directories that failed.
 
 Progress shows in the bottom line. While it runs, you keep searching the previous index.
 

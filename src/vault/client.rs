@@ -237,6 +237,7 @@ impl VaultClient {
                 message: format!("invalid JSON response: {e}"),
             });
         }
+        let retry_after = retry_after(resp.headers());
         let message = resp
             .json::<ErrorBody>()
             .await
@@ -246,6 +247,17 @@ impl VaultClient {
             StatusCode::FORBIDDEN => VaultError::Forbidden,
             StatusCode::NOT_FOUND => VaultError::NotFound,
             StatusCode::UNAUTHORIZED => VaultError::Unauthenticated,
+            // Rate limit quotas, and sealed, standby or overloaded nodes
+            // (often behind a load balancer): worth another try shortly.
+            StatusCode::TOO_MANY_REQUESTS
+            | StatusCode::INTERNAL_SERVER_ERROR
+            | StatusCode::BAD_GATEWAY
+            | StatusCode::SERVICE_UNAVAILABLE
+            | StatusCode::GATEWAY_TIMEOUT => VaultError::Transient {
+                status: status.as_u16(),
+                message,
+                retry_after,
+            },
             _ => VaultError::Other {
                 status: status.as_u16(),
                 message,
@@ -423,6 +435,19 @@ fn redirect_origin(resp: &reqwest::Response) -> String {
         .map(|u| u.origin().ascii_serialization())
         .filter(|o| o != "null")
         .unwrap_or_else(|| "an unknown location".to_owned())
+}
+
+/// `Retry-After` in whole seconds. Vault sends seconds; an HTTP date is
+/// ignored, and the caller falls back to its own backoff.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .map(Duration::from_secs)
 }
 
 fn error_chain(err: &dyn std::error::Error) -> String {

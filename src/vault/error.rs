@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use thiserror::Error;
 
 /// Errors returned by the Vault API, classified so the UI can tell
@@ -19,6 +21,15 @@ pub enum VaultError {
         "vault redirected to {0}; vlt does not follow redirects, set the address to the server that answers"
     )]
     Redirected(String),
+    /// A status that may clear up on its own: 429 (rate limit quota) or a
+    /// 5xx from a sealed, standby or overloaded node.
+    #[error("vault returned {status}: {message}")]
+    Transient {
+        status: u16,
+        message: String,
+        /// The server's `Retry-After`, in whole seconds.
+        retry_after: Option<Duration>,
+    },
     #[error("vault returned {status}: {message}")]
     Other { status: u16, message: String },
     /// Refused by vlt itself, before any request: the path is outside `--path`.
@@ -38,5 +49,10 @@ impl VaultError {
             self,
             Self::Unauthenticated | Self::Unreachable(_) | Self::Redirected(_)
         )
+    }
+
+    /// Errors worth retrying after a pause.
+    pub fn is_transient(&self) -> bool {
+        matches!(self, Self::Transient { .. })
     }
 }
