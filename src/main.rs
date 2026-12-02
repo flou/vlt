@@ -19,7 +19,7 @@ use vlt::app::{Action, App, Effect, Viewport};
 use vlt::cli::{Cli, Command as Cmd};
 use vlt::clipboard::{Clipboard, ExitGuard};
 use vlt::config::{self, Config};
-use vlt::index::crawler;
+use vlt::index::{Index, crawler};
 use vlt::logging::{self, LogHandle};
 use vlt::vault::{CLEARTEXT_WARNING, RequestStats, VaultClient, is_cleartext_remote};
 use vlt::worker::{self, AppEvent, Command};
@@ -122,14 +122,29 @@ async fn tui(config: Config, cache: CacheUse, log: &LogHandle) -> anyhow::Result
     result
 }
 
+/// The saved index of the active profile, if there is one.
+fn load_cached_index(config: &Config) -> Option<Index> {
+    let profile = config.profile();
+    cache::default_dir().and_then(|dir| cache::load(&dir, &profile.cache_name(), &profile.addr))
+}
+
+/// The secrets, one path per line on stdout, then the directories that could not be
+/// listed on stderr. Paths are escaped: a name can hold control characters.
+fn print_entries(index: &Index) {
+    for entry in &index.entries {
+        println!("{}", escape::control_chars(&entry.full_path()));
+    }
+    for dir in &index.unlisted {
+        eprintln!("not listable: {}", escape::control_chars(&dir.full_path()));
+    }
+}
+
 /// `vlt open`: the saved index, when there is one, tells secrets from directories.
 /// The only request is `sys/seal-status`, sent without a token, to learn whether the
 /// server is Vault or OpenBao, unless the profile sets `web_ui`.
 async fn open(config: &Config, input: &str) -> anyhow::Result<()> {
     let profile = config.profile();
-    let index = cache::default_dir()
-        .and_then(|dir| cache::load(&dir, &profile.cache_name(), &profile.addr))
-        .unwrap_or_default();
+    let index = load_cached_index(config).unwrap_or_default();
     let client = VaultClient::new(
         &profile.addr,
         SecretString::from(String::new()),
@@ -147,20 +162,13 @@ async fn open(config: &Config, input: &str) -> anyhow::Result<()> {
 /// `vlt ls --offline`: the saved index, without asking Vault anything.
 fn print_cached_index(config: &Config) -> anyhow::Result<()> {
     let profile = config.profile();
-    let index = cache::default_dir()
-        .and_then(|dir| cache::load(&dir, &profile.cache_name(), &profile.addr))
-        .with_context(|| {
-            format!(
-                "no saved index for profile {}: run vlt without --offline once",
-                profile.name
-            )
-        })?;
-    for entry in &index.entries {
-        println!("{}", escape::control_chars(&entry.full_path()));
-    }
-    for dir in &index.unlisted {
-        eprintln!("not listable: {}", escape::control_chars(&dir.full_path()));
-    }
+    let index = load_cached_index(config).with_context(|| {
+        format!(
+            "no saved index for profile {}: run vlt without --offline once",
+            profile.name
+        )
+    })?;
+    print_entries(&index);
     let age = index
         .indexed_at
         .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
@@ -190,12 +198,7 @@ async fn print_index(config: &Config) -> anyhow::Result<()> {
         plan.mounts.len()
     );
     let index = crawler::crawl(Arc::clone(&client), plan, config.crawl_limits(), |_| {}).await?;
-    for entry in &index.entries {
-        println!("{}", escape::control_chars(&entry.full_path()));
-    }
-    for dir in &index.unlisted {
-        eprintln!("not listable: {}", escape::control_chars(&dir.full_path()));
-    }
+    print_entries(&index);
     eprintln!(
         "{} secrets, {} unlisted dirs, {} requests in {:.2?}",
         index.entries.len(),
