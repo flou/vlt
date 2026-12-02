@@ -1,7 +1,7 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Style};
-use ratatui::text::{Line, Span};
+use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 use secrecy::ExposeSecret;
 
@@ -89,26 +89,16 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
         .iter()
         .enumerate()
         .map(|(i, (key, value))| {
-            let value = if detail.revealed.contains(&i) {
-                let text = value.expose_secret();
-                let mut lines = text.lines();
-                let first = lines.next().unwrap_or("");
-                let more = lines.count();
-                let mut spans = vec![Span::styled(first, VALUE)];
-                if more > 0 {
-                    spans.push(Span::styled(
-                        format!("  (+{more} lines, c to copy all)"),
-                        DIM,
-                    ));
-                }
-                Line::from(spans)
+            let (value, height) = if detail.revealed.contains(&i) {
+                revealed_value(value.expose_secret())
             } else {
-                Line::styled(MASK, DIM)
+                (Text::from(Line::styled(MASK, DIM)), 1)
             };
             Row::new([
                 Cell::from(Span::styled(key.clone(), Style::new().fg(accent()))),
                 Cell::from(value),
             ])
+            .height(height)
         })
         .collect();
     let table = Table::new(rows, [Constraint::Length(key_width), Constraint::Fill(1)])
@@ -120,6 +110,31 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
         .with_selected(detail.table.selected());
     f.render_stateful_widget(table, body, &mut state);
     height
+}
+
+/// Most lines of one revealed value the field table shows; the rest is a count.
+const VALUE_LINES: usize = 12;
+
+/// A revealed value with all its lines (a certificate, a note), up to `VALUE_LINES`,
+/// and the height of the row that holds it.
+fn revealed_value(text: &str) -> (Text<'static>, u16) {
+    let total = text.lines().count();
+    let mut lines: Vec<Line> = text
+        .lines()
+        .take(VALUE_LINES)
+        .map(|l| Line::styled(l.to_owned(), VALUE))
+        .collect();
+    if total > VALUE_LINES {
+        lines.push(Line::styled(
+            format!("… +{} more lines, c to copy all", total - VALUE_LINES),
+            DIM,
+        ));
+    }
+    if lines.is_empty() {
+        lines.push(Line::raw(""));
+    }
+    let height = lines.len() as u16;
+    (Text::from(lines), height)
 }
 
 /// The secret as a JSON or YAML document, values masked until revealed; returns the
@@ -171,6 +186,26 @@ fn document_line(line: &str, format: Format) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_revealed_multiline_value_shows_every_line_up_to_a_cap() {
+        let (text, height) = revealed_value("a\nb\nc");
+        assert_eq!((text.lines.len(), height), (3, 3));
+        let long = (0..VALUE_LINES + 5)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (text, height) = revealed_value(&long);
+        assert_eq!(height as usize, VALUE_LINES + 1);
+        assert!(
+            text.lines
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("+5 more lines")
+        );
+        assert_eq!(revealed_value("").1, 1);
+    }
 
     #[test]
     fn key_column_counts_columns_not_chars() {
