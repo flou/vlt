@@ -116,7 +116,7 @@ impl App {
                     && let Some(at) = Arc::make_mut(&mut self.index).insert(entry)
                 {
                     self.paths_inserted(at);
-                    self.flash("This secret was not indexed yet: added", false);
+                    self.flash("Added to the index (it was not indexed yet)", false);
                     return vec![Effect::SaveCache];
                 }
                 Vec::new()

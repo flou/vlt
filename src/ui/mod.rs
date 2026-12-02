@@ -307,11 +307,11 @@ fn hints(app: &App) -> Vec<(String, &'static str)> {
             detail(Action::Reveal),
             detail(Action::RevealAll),
             detail(Action::CopyValue),
+            detail(Action::Back),
             detail(Action::ShowJson),
             detail(Action::ShowYaml),
             global(Action::CopyPath),
             detail(Action::BrowseHere),
-            detail(Action::Back),
             global(Action::Help),
         ],
     };
