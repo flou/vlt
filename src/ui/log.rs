@@ -215,12 +215,21 @@ fn kv(key: &str, value: String) -> Line<'static> {
 
 /// Colours a ring line by the level stored with it.
 fn entry_style(entry: &LogEntry) -> Style {
+    if is_data_read(entry) {
+        return Style::new().fg(accent());
+    }
     match entry.level {
         Level::ERROR => Style::new().fg(Color::Red),
         Level::WARN => Style::new().fg(Color::Yellow),
         Level::DEBUG | Level::TRACE => DIM,
         Level::INFO => Style::new(),
     }
+}
+
+/// A read of secret values (`GET mount/data/path`), the lines an audit log would show
+/// for this session, as opposed to the metadata and LIST requests around them.
+fn is_data_read(entry: &LogEntry) -> bool {
+    entry.text.contains(" GET ") && entry.text.contains("/data/")
 }
 
 /// How many rows a line of `chars` characters takes under `wrap`.
@@ -345,6 +354,21 @@ mod window_tests {
             let got = log_window(&entries, width, skip, take);
             let want: Vec<Line> = full.iter().skip(skip).take(take).cloned().collect();
             assert_eq!(got, want, "skip={skip} take={take}");
+        }
+    }
+
+    #[test]
+    fn reads_of_secret_values_stand_out_from_other_requests() {
+        let read = entry(
+            Level::DEBUG,
+            "  1.0s DEBUG GET secrets/data/apps/prod/db ok, 3ms",
+        );
+        assert_eq!(entry_style(&read).fg, Some(accent()));
+        for other in [
+            "  1.0s DEBUG GET secrets/metadata/apps/prod/db ok, 3ms",
+            "  1.0s DEBUG LIST secrets/metadata/apps/ ok, 3ms",
+        ] {
+            assert_eq!(entry_style(&entry(Level::DEBUG, other)), DIM, "{other}");
         }
     }
 }
