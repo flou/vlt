@@ -23,12 +23,16 @@ use crate::vault::{
 };
 use crate::worker::{AppEvent, Command};
 
+mod cursor;
+#[cfg(test)]
+mod test_support;
+
+pub use cursor::{Cursor, SCROLL_MARGIN, scroll_to_keep};
+
 const FLASH_FOR: Duration = Duration::from_secs(4);
 /// How long the cursor rests on a secret before the preview fetches its metadata, so
 /// scrolling through a list sends nothing.
 pub const PREVIEW_DELAY: Duration = Duration::from_millis(300);
-/// Rows of context kept visible around the cursor while scrolling a list (as in tkt).
-pub const SCROLL_MARGIN: usize = 2;
 
 #[derive(Debug)]
 pub enum Action {
@@ -1545,133 +1549,11 @@ fn skipped_list(names: &[String]) -> String {
     list
 }
 
-/// A list's cursor and its scroll offset (the first row drawn), kept by dispatch.
-///
-/// [`Cursor::select`] leaves the offset alone; the renderer reconciles it with
-/// [`Cursor::offset`], and the next movement starts from what was drawn.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct Cursor {
-    selected: Option<usize>,
-    scroll: usize,
-}
-
-impl Cursor {
-    pub fn selected(&self) -> Option<usize> {
-        self.selected
-    }
-
-    pub fn select(&mut self, index: Option<usize>) {
-        self.selected = index;
-    }
-
-    /// The first row to draw for a `viewport`-row window over `len` rows.
-    pub fn offset(&self, len: usize, viewport: usize) -> usize {
-        scroll_to_keep(self.scroll, self.selected.unwrap_or(0), len, viewport)
-    }
-
-    fn go(&mut self, target: Option<usize>, len: usize, viewport: usize) {
-        let drawn = self.offset(len, viewport);
-        self.selected = target;
-        self.scroll = scroll_to_keep(drawn, target.unwrap_or(0), len, viewport);
-    }
-
-    /// Apply a movement action; `false` when `action` is not one.
-    fn movement(&mut self, action: KeyAction, len: usize, viewport: usize) -> bool {
-        let page = viewport.max(1) as isize;
-        let target = match action {
-            KeyAction::Up => step(self.selected, len, -1),
-            KeyAction::Down => step(self.selected, len, 1),
-            KeyAction::PageUp => step(self.selected, len, -page),
-            KeyAction::PageDown => step(self.selected, len, page),
-            KeyAction::Top => (len > 0).then_some(0),
-            KeyAction::Bottom => len.checked_sub(1),
-            _ => return false,
-        };
-        self.go(target, len, viewport);
-        true
-    }
-}
-
-fn step(current: Option<usize>, len: usize, delta: isize) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
-    let cur = current.unwrap_or(0) as isize;
-    Some((cur + delta).clamp(0, len as isize - 1) as usize)
-}
-
-/// The first visible row that keeps `cursor` in view within a `viewport`-row window.
-///
-/// The window does not move until the cursor comes within [`SCROLL_MARGIN`] rows of its
-/// edge, so moving up from the bottom of a long list moves the cursor, not the list. At
-/// either end the window is pinned.
-pub fn scroll_to_keep(scroll: usize, cursor: usize, rows: usize, viewport: usize) -> usize {
-    if rows <= viewport || viewport == 0 {
-        return 0;
-    }
-    let margin = SCROLL_MARGIN.min(viewport.saturating_sub(1) / 2);
-    let last_start = rows - viewport;
-    if cursor < scroll + margin {
-        return cursor.saturating_sub(margin);
-    }
-    if cursor + margin >= scroll + viewport {
-        return (cursor + margin + 1 - viewport).min(last_start);
-    }
-    scroll.min(last_start)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::test_support::*;
     use super::*;
     use crate::index::DirRef;
-
-    fn entry(path: &str) -> SecretEntry {
-        SecretEntry {
-            mount: "secrets".into(),
-            path: path.into(),
-        }
-    }
-
-    fn sample_index() -> Index {
-        Index {
-            mounts: vec!["secrets".into()],
-            entries: vec![
-                entry("prd/payments/stripe/api"),
-                entry("prd/payments/stripe/webhook"),
-                entry("stg/payments/stripe/api"),
-            ],
-            unlisted: vec![DirRef {
-                mount: "secrets".into(),
-                dir: "locked/".into(),
-            }],
-            indexed_at: Some(SystemTime::now()),
-        }
-    }
-
-    fn app() -> App {
-        let (mut app, _) = App::new(
-            vec!["staging".into(), "playground".into()],
-            0,
-            "https://v".into(),
-            Duration::from_secs(1800),
-            Some(sample_index()),
-            false,
-        );
-        app.crawl = CrawlState::Idle;
-        app
-    }
-
-    fn app_at(addr: &str) -> App {
-        App::new(
-            vec!["p".into()],
-            0,
-            addr.into(),
-            Duration::from_secs(1800),
-            Some(sample_index()),
-            false,
-        )
-        .0
-    }
 
     #[test]
     fn plain_http_to_a_remote_host_flashes_a_warning_at_start() {
@@ -1684,42 +1566,6 @@ mod tests {
     fn https_and_loopback_http_start_without_a_flash() {
         assert!(app_at("https://vault.example").flash.is_none());
         assert!(app_at("http://127.0.0.1:8200").flash.is_none());
-    }
-
-    fn key(code: KeyCode) -> Action {
-        Action::Key(KeyEvent::from(code))
-    }
-
-    fn ctrl(c: char) -> Action {
-        Action::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
-    }
-
-    fn type_str(app: &mut App, s: &str) {
-        for c in s.chars() {
-            app.update(key(KeyCode::Char(c)));
-        }
-    }
-
-    fn read_generation(effects: &[Effect]) -> u64 {
-        match effects {
-            [Effect::Send(Command::ReadSecret { generation, .. })] => *generation,
-            other => panic!("expected a ReadSecret effect, got {other:?}"),
-        }
-    }
-
-    fn secret(fields: &[(&str, &str)]) -> SecretData {
-        SecretData {
-            fields: fields
-                .iter()
-                .map(|(k, v)| (k.to_string(), SecretString::from(v.to_string())))
-                .collect(),
-            version: Some(3),
-            created_time: None,
-        }
-    }
-
-    fn hit_paths(app: &App) -> Vec<String> {
-        app.hits.iter().map(|h| app.paths[h.idx].clone()).collect()
     }
 
     #[test]
@@ -1803,12 +1649,6 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, Effect::Send(Command::Crawl)))
         );
-    }
-
-    fn starts_crawling(effects: &[Effect]) -> bool {
-        effects
-            .iter()
-            .any(|e| matches!(e, Effect::Send(Command::Crawl)))
     }
 
     #[test]
@@ -1965,19 +1805,6 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
-    }
-
-    /// Opens the webhook secret with `fields` loaded, ready for detail keys.
-    fn open_secret(fields: &[(&str, &str)]) -> App {
-        let mut app = app();
-        type_str(&mut app, "webhook");
-        let generation = read_generation(&app.update(key(KeyCode::Enter)));
-        app.update(Action::Event(AppEvent::Secret {
-            generation,
-            entry: entry("prd/payments/stripe/webhook"),
-            result: Ok(secret(fields)),
-        }));
-        app
     }
 
     #[test]
@@ -2425,24 +2252,6 @@ mod tests {
         assert!(app.preview_entry().is_none());
     }
 
-    /// Opens `prd/payments/stripe/webhook` and delivers its (version 3) contents.
-    fn app_with_open_secret() -> App {
-        let mut app = app();
-        type_str(&mut app, "webhook");
-        let generation = read_generation(&app.update(key(KeyCode::Enter)));
-        app.update(Action::Event(AppEvent::Secret {
-            generation,
-            entry: entry("prd/payments/stripe/webhook"),
-            result: Ok(secret(&[("A", "1")])),
-        }));
-        app
-    }
-
-    fn palette_labels(app: &App) -> Vec<String> {
-        let palette = app.palette.as_ref().expect("palette is open");
-        palette.items.iter().map(|i| i.label.clone()).collect()
-    }
-
     #[test]
     fn palette_lists_each_command_once_on_an_open_secret() {
         let mut app = app_with_open_secret();
@@ -2476,13 +2285,6 @@ mod tests {
             app.detail.as_ref().unwrap().state,
             DetailState::Loading
         ));
-    }
-
-    fn meta_at(version: u64) -> Result<SecretMeta, VaultError> {
-        Ok(SecretMeta {
-            current_version: Some(version),
-            ..SecretMeta::default()
-        })
     }
 
     #[test]
@@ -2561,20 +2363,6 @@ mod tests {
         assert!(matches!(effects.as_slice(), [Effect::SaveCache]));
         assert_eq!(app.current_entry().unwrap(), selected);
         assert_eq!(app.flash.as_ref().unwrap().text, "Index updated: +1 −1");
-    }
-
-    /// Searches "api" and selects the second hit, `stg/payments/stripe/api`.
-    fn app_with_stg_api_selected() -> App {
-        let mut app = app();
-        type_str(&mut app, "api");
-        app.update(key(KeyCode::Down));
-        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
-        app
-    }
-
-    fn finish_crawl_with(app: &mut App, index: Index) {
-        app.crawl = CrawlState::Running(Progress::default());
-        app.update(Action::Event(AppEvent::CrawlDone(Ok(index))));
     }
 
     #[test]
@@ -2670,21 +2458,6 @@ mod tests {
         }));
         assert_eq!(app.index.entries.len(), 2);
         assert_eq!(app.selected_hit_entry(), Some(&target));
-    }
-
-    fn assert_paths_in_sync(app: &App) {
-        assert_eq!(app.paths, app.index.full_paths());
-        let fresh = Searcher::default().search(app.query.value(), &app.paths);
-        assert_eq!(app.hits, fresh);
-    }
-
-    fn secret_event(app: &mut App, path: &str, result: Result<SecretData, VaultError>) {
-        let generation = read_generation(&app.go(&format!("secrets/{path}")));
-        app.update(Action::Event(AppEvent::Secret {
-            generation,
-            entry: entry(path),
-            result,
-        }));
     }
 
     #[test]
@@ -2866,30 +2639,6 @@ mod tests {
     }
 
     // ------------------------------------------------ streamed crawl batches
-
-    fn first_crawl_app() -> App {
-        let (app, effects) = App::new(
-            vec!["staging".into()],
-            0,
-            "https://v".into(),
-            Duration::from_secs(1800),
-            None,
-            false,
-        );
-        assert!(starts_crawling(&effects));
-        app
-    }
-
-    fn batch(paths: &[&str]) -> Action {
-        Action::Event(AppEvent::CrawlBatch(
-            paths.iter().map(|p| entry(p)).collect(),
-        ))
-    }
-
-    fn selected_path(app: &App) -> Option<String> {
-        let hit = app.hits.get(app.search_state.selected()?)?;
-        app.paths.get(hit.idx).cloned()
-    }
 
     #[test]
     fn a_first_crawl_is_searchable_before_it_is_done() {
