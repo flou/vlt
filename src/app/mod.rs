@@ -168,6 +168,8 @@ pub struct App {
     pub palette: Option<Palette>,
     /// Whether the results and the browser show the preview pane.
     pub preview: bool,
+    /// Whether search results put the secret's name first and its directories after.
+    pub leaf_first: bool,
     /// Metadata fetched for the preview, by secret.
     pub metadata: HashMap<SecretEntry, Result<SecretMeta, VaultError>>,
     meta_pending: HashSet<SecretEntry>,
@@ -246,6 +248,7 @@ impl App {
             return_mode: Mode::Search,
             palette: None,
             preview: false,
+            leaf_first: true,
             metadata: HashMap::new(),
             meta_pending: HashSet::new(),
             hover: None,

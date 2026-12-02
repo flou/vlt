@@ -10,6 +10,10 @@
 # Start with the preview pane (versions and metadata, never values) open; v toggles it.
 # preview = true
 
+# Search results show the secret's name first and its directories after it, dimmed
+# (`database   secrets/apps/prod/payments`); false shows the whole path in one piece.
+# leaf_first = true
+
 # LIST requests in flight during a crawl (1 to 32).
 # concurrency = 6
 

@@ -392,6 +392,8 @@ mod tests {
         );
         app.crawl = CrawlState::Idle;
         app.preview = false;
+        // The window tests below read whole paths.
+        app.leaf_first = false;
         app
     }
 
@@ -516,6 +518,21 @@ mod tests {
         let find = |name: &str| rows.iter().find(|r| r.contains(name)).expect(name);
         assert!(find("▸ a/").ends_with('2'), "{rows:#?}");
         assert!(find("▸ b/").ends_with('1'), "{rows:#?}");
+    }
+
+    #[test]
+    fn leaf_first_results_show_the_name_before_its_directories() {
+        let mut app = app();
+        app.leaf_first = true;
+        app.paths = vec![
+            "secret/apps/prod/db".into(),
+            "secret/apps/prod/api-key".into(),
+        ];
+        app.hits = (0..2).map(|idx| Hit { idx, score: 0 }).collect();
+        app.search_state.select(Some(0));
+        let buf = render(&app);
+        assert_eq!(row(&buf, LIST_TOP), "▌ db       secret/apps/prod");
+        assert_eq!(row(&buf, LIST_TOP + 1), "  api-key  secret/apps/prod");
     }
 
     #[test]

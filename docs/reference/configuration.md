@@ -40,6 +40,7 @@ top = []
 | `refresh_secs` | integer | `14400` | Seconds between background re-crawls, counted from when the index was built. At start, vlt crawls only when the saved index is older than this; `^R` always crawls. Values under `30` are raised to `30`. |
 | `clipboard_clear_secs` | integer | `30` | Clear a copied value from the clipboard after this many seconds. `0` disables clearing. |
 | `preview` | boolean | `true` | Start with the preview pane open in the results and the browser. `v` toggles it. The pane reads metadata only, never values. |
+| `leaf_first` | boolean | `true` | Search results show the secret's name first, in a column, then its directories dimmed. `false` shows the whole path in one piece, cut on the left when it does not fit. |
 | `concurrency` | integer | `6` | `LIST` requests in flight during a crawl. Clamped to `1`–`32`. |
 | `max_requests_per_sec` | integer | `20` | Most `LIST` requests a crawl starts per second, to spread its load on Vault over time. `0`: no cap, only `concurrency` bounds the crawl. |
 

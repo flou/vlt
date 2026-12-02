@@ -64,11 +64,27 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     let height = list.height as usize;
     let (rows, mut state) = super::window(&app.search_state, app.hits.len(), height);
     let mut highlighter = Highlighter::new(app.query.value());
-    let items: Vec<ListItem> = app.hits[rows]
+    // One leaf column for the visible rows, so the directories line up beside it; at
+    // most two thirds of the row, the rest being what tells the directories apart.
+    let leaf_col = app.hits[rows.clone()]
         .iter()
-        .map(|h| {
+        .map(|h| text::leaf_width(&app.paths[h.idx]))
+        .max()
+        .unwrap_or(0)
+        .min(width * 2 / 3);
+    let selected = state.selected().map(|s| rows.start + s);
+    let items: Vec<ListItem> = app.hits[rows.clone()]
+        .iter()
+        .enumerate()
+        .map(|(n, h)| {
             let path = &app.paths[h.idx];
-            ListItem::new(text::path_line(path, &highlighter.indices(path), width))
+            let matched = highlighter.indices(path);
+            let on_cursor = selected == Some(rows.start + n);
+            ListItem::new(if app.leaf_first {
+                text::leaf_first_line(path, &matched, width, leaf_col, on_cursor)
+            } else {
+                text::path_line_in(path, &matched, width, on_cursor)
+            })
         })
         .collect();
     let list_widget = List::new(items)

@@ -6,6 +6,7 @@
 //! concurrency = 6              # LISTs in flight during a crawl (1-32)
 //! max_requests_per_sec = 20    # crawl rate cap; 0 removes it
 //! preview = true               # start with the preview pane open (v toggles it)
+//! leaf_first = true            # results: the secret's name first, its directories after
 //! default_profile = "staging"
 //!
 //! [[profile]]
@@ -102,6 +103,7 @@ pub struct FileConfig {
     concurrency: Option<usize>,
     max_requests_per_sec: Option<u32>,
     preview: Option<bool>,
+    leaf_first: Option<bool>,
     #[serde(default, rename = "profile")]
     profiles: Vec<Profile>,
     #[serde(default)]
@@ -121,9 +123,15 @@ pub struct Config {
     concurrency: Option<usize>,
     max_requests_per_sec: Option<u32>,
     preview: Option<bool>,
+    leaf_first: Option<bool>,
 }
 
 impl Config {
+    /// Whether search results show the secret's name first, then its directories.
+    pub fn leaf_first(&self) -> bool {
+        self.leaf_first.unwrap_or(true)
+    }
+
     /// Whether the results and the browser start with the preview pane open.
     pub fn preview(&self) -> bool {
         self.preview.unwrap_or(true)
@@ -334,6 +342,7 @@ pub fn resolve(
         concurrency: file.concurrency,
         max_requests_per_sec: file.max_requests_per_sec,
         preview: file.preview,
+        leaf_first: file.leaf_first,
     })
 }
 
@@ -689,6 +698,13 @@ mod tests {
         assert!(c.confine(&["secrets/a/.\t./b".into()]).is_err());
         assert!(c.confine(&["secrets/a\nb/".into()]).is_err());
         assert!(c.confine(&["/".into()]).is_err());
+    }
+
+    #[test]
+    fn results_put_the_leaf_first_unless_the_config_says_otherwise() {
+        assert!(resolve(file(TWO), None, None, None).unwrap().leaf_first());
+        let toml = format!("leaf_first = false\n{TWO}");
+        assert!(!resolve(file(&toml), None, None, None).unwrap().leaf_first());
     }
 
     #[test]
