@@ -26,7 +26,7 @@ The path index of one profile. Characters other than letters, digits, `-` and `_
 - **Contents:** a format version, the server address, the KV v2 mounts, every indexed `mount/path`, the directories that could not be listed, and when the index was built. No values, no metadata, no token.
 - **Permissions:** `0600`, written atomically (temporary file, then rename).
 - **Written:** after each crawl, and when opening a secret adds it to or removes it from the index.
-- **Read:** at startup and on a profile switch, unless `--no-cache` is given. It is ignored when its address differs from the profile's current `addr` or its format version is older. It is then replaced after the next crawl.
+- **Read:** at startup and on a profile switch, unless `--no-cache` is given, and by `vlt ls --offline` and `vlt open`. It is ignored when its address differs from the profile's current `addr` or its format version is older. It is then replaced after the next crawl.
 
 Deleting it is safe: vlt crawls again.
 

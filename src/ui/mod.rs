@@ -4,7 +4,7 @@ mod log;
 mod overlay;
 mod preview;
 mod search;
-pub(crate) mod text;
+pub mod text;
 
 use std::cell::Cell;
 use std::time::{Instant, SystemTime};
@@ -161,6 +161,11 @@ fn index_status(app: &App) -> Vec<Span<'static>> {
                 spans.push(Span::styled(
                     " · refresh failed",
                     Style::new().fg(Color::Red),
+                ));
+            } else if app.offline && app.crawl == CrawlState::Idle {
+                spans.push(Span::styled(
+                    " · offline (^R)",
+                    Style::new().fg(Color::Yellow),
                 ));
             } else if app.is_stale() && app.crawl == CrawlState::Idle {
                 spans.push(Span::styled(

@@ -17,6 +17,7 @@ The options apply to every command and can come before or after it (`vlt -p prod
 | `--config <PATH>` | Config file to read instead of the default. A missing file is an error here, unlike the default path. |
 | `--path <MOUNT/DIR>` | Confine the session to this subtree of the starting profile, e.g. `secrets/apps/dev/`. The first segment is the mount. vlt crawls only this subtree (in place of discovery or the profile's `roots`), and refuses to read, preview or browse anything outside it, including paths typed at the `:` prompt. Repeat the option for several subtrees. `.` and `..` segments are an error. Other profiles are not confined. The header shows the scope after `path:`. |
 | `--no-cache` | Ignore the saved index at startup and crawl from scratch. The new index is still saved. |
+| `--offline` | Use the saved index as it is, however old: no crawl at startup or every `refresh_secs`, only when you press `^R`. The bottom line shows `offline (^R)`. Without a saved index for the profile, vlt crawls as usual. Opening a secret still reads it from Vault. With `ls`, prints the saved index instead of crawling, and fails when there is none. Can't be combined with `--no-cache`. |
 | `-h`, `--help` | Print help. |
 | `-V`, `--version` | Print the version. |
 
@@ -25,7 +26,7 @@ The options apply to every command and can come before or after it (`vlt -p prod
 | Command | Does |
 |---|---|
 | `run` | Open the TUI (the default). |
-| `ls` | Crawl once, print every indexed path (`mount/path`) to stdout, report the request count and timing on stderr, and exit. Doesn't open the TUI or use the cached index. `--print-index` is an older spelling of it. |
+| `ls` | Crawl once, print every indexed path (`mount/path`) to stdout, report the request count and timing on stderr, and exit. Doesn't open the TUI or use the cached index, unless `--offline` is given: then it prints the cached index and sends nothing to Vault. `--print-index` is an older spelling of it. |
 | `check` | Check the starting profile without opening the TUI: config, token, access to Vault. See [below](#vlt-check). |
 | `open <TARGET>` | Open the Vault web UI on a secret or directory, and print the URL. `TARGET` is anything the `:` prompt takes: `mount/path`, `mount/dir/`, an API path, a `vault kv` command or a web UI URL. The saved index of the starting profile tells a secret from a directory; without one, a trailing `/` means a directory. Honours `--path`. Reads nothing from Vault: its only request is `sys/seal-status`, without a token, to pick the URL shape of Vault or OpenBao (skipped when the profile sets `web_ui`). |
 | `keys` | Print every action with its keys, per context, as `[keys.*]` tables to copy into the config, with your remapping applied. Needs no Vault address. |
@@ -61,6 +62,7 @@ vlt -p prod                           # a named profile
 vlt --addr https://vault.example      # a server with or without a profile
 vlt --path secrets/apps/dev/          # search one subtree only
 vlt ls | grep payments                # use the index in scripts
+vlt --offline                         # the saved index, no crawl until ^R
 vlt -p prod check                     # why doesn't prod work?
 vlt open secrets/apps/dev/payments    # the web UI page of a secret
 ```

@@ -223,6 +223,8 @@ pub struct App {
     /// Set by `--path`: nothing outside it is opened or browsed.
     pub scope: Option<Scope>,
     pub refresh_every: Duration,
+    /// Set by `--offline`: the saved index is used as it is, and only `^R` crawls.
+    pub offline: bool,
 
     pub index: Index,
     /// Full paths, parallel to `index.entries`; the search haystack.
@@ -278,7 +280,10 @@ impl App {
         addr: String,
         refresh_every: Duration,
         cached: Option<Index>,
+        offline: bool,
     ) -> (Self, Vec<Effect>) {
+        // Offline only skips the crawl when there is an index to show instead.
+        let crawl_now = !(offline && cached.is_some());
         let mut app = Self {
             profiles,
             active_profile,
@@ -288,6 +293,7 @@ impl App {
             accent: None,
             scope: None,
             refresh_every,
+            offline,
             index: Index::default(),
             paths: Vec::new(),
             searcher: Searcher::default(),
@@ -326,7 +332,9 @@ impl App {
             Effect::Send(Command::CheckToken),
             Effect::Send(Command::DetectWebUi),
         ];
-        effects.extend(app.start_crawl(false));
+        if crawl_now {
+            effects.extend(app.start_crawl(false));
+        }
         (app, effects)
     }
 
@@ -437,7 +445,11 @@ impl App {
         let due = self
             .last_crawl
             .is_none_or(|t| t.elapsed() >= self.refresh_every);
-        if due && self.crawl == CrawlState::Idle && matches!(self.token, TokenState::Valid { .. }) {
+        if due
+            && !self.offline
+            && self.crawl == CrawlState::Idle
+            && matches!(self.token, TokenState::Valid { .. })
+        {
             effects.extend(self.start_crawl(false));
         }
         effects
@@ -1425,6 +1437,7 @@ mod tests {
             "https://v".into(),
             Duration::from_secs(1800),
             Some(sample_index()),
+            false,
         );
         app.crawl = CrawlState::Idle;
         app
@@ -1470,6 +1483,7 @@ mod tests {
             "a".into(),
             Duration::from_secs(60),
             None,
+            false,
         );
         assert!(matches!(
             effects.as_slice(),
@@ -1482,6 +1496,55 @@ mod tests {
     }
 
     #[test]
+    fn offline_uses_the_cache_without_crawling() {
+        let (mut app, effects) = App::new(
+            vec!["p".into()],
+            0,
+            "a".into(),
+            Duration::from_secs(60),
+            Some(sample_index()),
+            true,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                Effect::Send(Command::CheckToken),
+                Effect::Send(Command::DetectWebUi),
+            ]
+        ));
+        assert_eq!(app.crawl, CrawlState::Idle);
+        // Never due on its own, even with a valid token…
+        app.token = TokenState::Valid {
+            name: "me".into(),
+            expires_at: None,
+        };
+        assert!(app.update(Action::Tick).is_empty());
+        // …but ^R still crawls.
+        assert!(
+            app.update(ctrl('r'))
+                .iter()
+                .any(|e| matches!(e, Effect::Send(Command::Crawl)))
+        );
+    }
+
+    #[test]
+    fn offline_without_cache_crawls() {
+        let (_, effects) = App::new(
+            vec!["p".into()],
+            0,
+            "a".into(),
+            Duration::from_secs(60),
+            None,
+            true,
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Send(Command::Crawl)))
+        );
+    }
+
+    #[test]
     fn links_follow_the_detected_web_ui() {
         let (mut app, _) = App::new(
             vec!["p".into()],
@@ -1489,6 +1552,7 @@ mod tests {
             "https://v.example".into(),
             Duration::from_secs(60),
             None,
+            false,
         );
         let target = Target::Dir {
             mount: "secrets".into(),

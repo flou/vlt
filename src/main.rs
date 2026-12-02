@@ -62,6 +62,7 @@ async fn main() -> anyhow::Result<()> {
         Err(e) => return Err(e),
     };
     match cli.action() {
+        Cmd::Ls if cli.offline => print_cached_index(&config),
         Cmd::Ls => print_index(&config).await,
         Cmd::Open { target } => open(&config, target).await,
         Cmd::Check => {
@@ -69,16 +70,29 @@ async fn main() -> anyhow::Result<()> {
             let verdict = check::run(&config, found, &mut std::io::stdout()).await?;
             std::process::exit(verdict.exit_code());
         }
-        Cmd::Run => tui(config, cli.no_cache, &log).await,
+        Cmd::Run => {
+            let cache = CacheUse {
+                read: !cli.no_cache,
+                offline: cli.offline,
+            };
+            tui(config, cache, &log).await
+        }
         Cmd::InitConfig { .. } | Cmd::Keys | Cmd::Completions { .. } => Ok(()),
     }
 }
 
-async fn tui(config: Config, no_cache: bool, log: &LogHandle) -> anyhow::Result<()> {
+/// How the TUI uses the saved index, from `--no-cache` and `--offline`.
+#[derive(Clone, Copy)]
+struct CacheUse {
+    read: bool,
+    offline: bool,
+}
+
+async fn tui(config: Config, cache: CacheUse, log: &LogHandle) -> anyhow::Result<()> {
     let mut terminal = ratatui::init();
     // Bracketed paste: a paste arrives whole, so it can't trigger single-key commands.
     let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
-    let result = run(&mut terminal, config, no_cache, log).await;
+    let result = run(&mut terminal, config, cache, log).await;
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
@@ -104,6 +118,36 @@ async fn open(config: &Config, input: &str) -> anyhow::Result<()> {
     let url = share::ui_url_for(input, profile, &index, ui).map_err(anyhow::Error::msg)?;
     println!("{url}");
     open_url(&url).with_context(|| format!("opening {url}"))
+}
+
+/// `vlt ls --offline`: the saved index, without asking Vault anything.
+fn print_cached_index(config: &Config) -> anyhow::Result<()> {
+    let profile = config.profile();
+    let index = cache::default_dir()
+        .and_then(|dir| cache::load(&dir, &profile.cache_name(), &profile.addr))
+        .with_context(|| {
+            format!(
+                "no saved index for profile {}: run vlt without --offline once",
+                profile.name
+            )
+        })?;
+    for entry in &index.entries {
+        println!("{}", entry.full_path());
+    }
+    for dir in &index.unlisted {
+        eprintln!("not listable: {}", dir.full_path());
+    }
+    let age = index
+        .indexed_at
+        .and_then(|t| std::time::SystemTime::now().duration_since(t).ok())
+        .unwrap_or_default();
+    eprintln!(
+        "{} secrets, {} unlisted dirs, from the saved index built {}",
+        index.entries.len(),
+        index.unlisted.len(),
+        ui::text::ago(age)
+    );
+    Ok(())
 }
 
 async fn print_index(config: &Config) -> anyhow::Result<()> {
@@ -147,7 +191,7 @@ struct Runtime<'a> {
     log: &'a LogHandle,
     clipboard: Clipboard,
     cache_dir: Option<PathBuf>,
-    use_cache: bool,
+    cache: CacheUse,
 }
 
 type Worker = (
@@ -181,14 +225,21 @@ impl Runtime<'_> {
         let cached = self
             .cache_dir
             .as_deref()
-            .filter(|_| self.use_cache)
+            .filter(|_| self.cache.read)
             .and_then(|dir| cache::load(dir, &profile.cache_name(), &profile.addr));
         match &cached {
+            Some(index) if self.cache.offline => tracing::info!(
+                "index cache: {} secrets, used as is (--offline)",
+                index.entries.len()
+            ),
             Some(index) => tracing::info!(
                 "index cache: {} secrets, shown until the crawl finishes",
                 index.entries.len()
             ),
-            None if self.use_cache => tracing::info!("index cache: none for this profile"),
+            None if self.cache.offline => {
+                tracing::info!("index cache: none for this profile, crawling despite --offline");
+            }
+            None if self.cache.read => tracing::info!("index cache: none for this profile"),
             None => tracing::info!("index cache: ignored (--no-cache)"),
         }
         let (mut app, effects) = App::new(
@@ -201,6 +252,7 @@ impl Runtime<'_> {
             profile.addr.clone(),
             self.config.refresh(),
             cached,
+            self.cache.offline,
         );
         app.keymap = self.config.keymap.clone();
         app.namespace = profile.namespace.clone();
@@ -299,7 +351,7 @@ fn draw(terminal: &mut DefaultTerminal, app: &App) -> std::io::Result<Viewport> 
 async fn run(
     terminal: &mut DefaultTerminal,
     config: Config,
-    no_cache: bool,
+    cache: CacheUse,
     log: &LogHandle,
 ) -> anyhow::Result<()> {
     let (commands, events, stats) = Runtime::start_worker(&config);
@@ -312,7 +364,7 @@ async fn run(
         log,
         clipboard,
         cache_dir: cache::default_dir(),
-        use_cache: !no_cache,
+        cache,
     };
     let (mut app, effects) = rt.new_app();
     rt.apply(&mut app, effects);

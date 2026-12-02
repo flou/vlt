@@ -18,7 +18,7 @@ vlt sends only `GET` and `LIST` requests, all under `/v1/`, with the headers `X-
 
 | Action | Requests |
 |---|---|
-| Start, `^R`, profile switch | `lookup-self` (`^R` also reloads the token first), then a crawl; at start and on a switch, also `seal-status` |
+| Start, `^R`, profile switch | `lookup-self` (`^R` also reloads the token first), then a crawl (skipped at start and on a switch under `--offline` when there is a saved index); at start and on a switch, also `seal-status` |
 | Crawl | `mounts`, `resultant-acl`, then one `LIST` per directory reachable from the starting points, at most `concurrency` at a time |
 | Background refresh | a crawl every `refresh_secs` (default 30 min) |
 | Searching, scrolling, browsing | none |

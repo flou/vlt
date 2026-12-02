@@ -24,6 +24,11 @@ pub struct Cli {
     /// Ignore the on-disk index cache at startup.
     #[arg(long, global = true)]
     pub no_cache: bool,
+    /// Use the saved index as it is: no crawl at startup or in the background,
+    /// only on ^R. Without a saved index, vlt crawls as usual. `ls` prints the
+    /// saved index instead of crawling.
+    #[arg(long, global = true, conflicts_with = "no_cache")]
+    pub offline: bool,
     /// Same as `vlt ls`; kept so existing scripts work.
     #[arg(long, hide = true)]
     pub print_index: bool,
@@ -101,6 +106,12 @@ mod tests {
         assert!(matches!(cli.action(), Command::Ls));
         assert_eq!(cli.profile.as_deref(), Some("dev"));
         assert_eq!(cli.path, ["secret/a/"]);
+    }
+
+    #[test]
+    fn offline_conflicts_with_no_cache() {
+        assert!(Cli::parse_from(["vlt", "--offline"]).offline);
+        assert!(Cli::try_parse_from(["vlt", "--offline", "--no-cache"]).is_err());
     }
 
     #[test]
