@@ -32,6 +32,14 @@ pub enum VaultError {
     },
     #[error("vault returned {status}: {message}")]
     Other { status: u16, message: String },
+    /// A response body passed the size cap, so vlt stopped reading it: a hostile or
+    /// broken server (or proxy) could otherwise make vlt buffer without end.
+    #[error("vault response larger than {} MiB; vlt stopped reading it", limit / (1024 * 1024))]
+    ResponseTooLarge { limit: usize },
+    /// The crawl passed its depth or size cap, as a looping or endless key tree
+    /// would make it. Holds why. The previous index is kept.
+    #[error("crawl stopped: {0}; the previous index is kept")]
+    CrawlTooLarge(String),
     /// Refused by vlt itself, before any request: the path is outside `--path`.
     #[error("outside --path {0}")]
     OutOfScope(String),

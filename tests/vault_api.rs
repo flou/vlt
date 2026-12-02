@@ -791,3 +791,87 @@ async fn dropping_the_worker_stops_its_crawl() {
         "the old worker kept crawling after its sender was dropped"
     );
 }
+
+/// A JSON LIST answer whose single key is `len` bytes long.
+fn list_body_of_size(len: usize) -> Vec<u8> {
+    format!(r#"{{"data":{{"keys":["{}"]}}}}"#, "x".repeat(len)).into_bytes()
+}
+
+#[tokio::test]
+async fn oversized_response_is_refused() {
+    let server = MockServer::start().await;
+    Mock::given(method("LIST"))
+        .and(path("/v1/secrets/metadata/big"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_bytes(list_body_of_size(33 * 1024 * 1024)),
+        )
+        .mount(&server)
+        .await;
+    let err = client(&server).list("secrets", "big/").await.unwrap_err();
+    assert!(
+        matches!(err, VaultError::ResponseTooLarge { .. }),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("32 MiB"), "{err}");
+}
+
+#[tokio::test]
+async fn response_under_the_cap_is_read() {
+    let server = MockServer::start().await;
+    Mock::given(method("LIST"))
+        .and(path("/v1/secrets/metadata/ok"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(list_body_of_size(1024 * 1024)))
+        .mount(&server)
+        .await;
+    let keys = client(&server).list("secrets", "ok/").await.unwrap();
+    assert_eq!(keys[0].len(), 1024 * 1024);
+}
+
+#[tokio::test]
+async fn oversized_error_body_keeps_the_status() {
+    let server = MockServer::start().await;
+    let huge = json!({"errors": ["x".repeat(128 * 1024)]});
+    for (url, code) in [("denied", 403), ("sealed", 503)] {
+        Mock::given(method("LIST"))
+            .and(path(format!("/v1/secrets/metadata/{url}")))
+            .respond_with(ResponseTemplate::new(code).set_body_json(&huge))
+            .mount(&server)
+            .await;
+    }
+    let c = client(&server);
+    assert_eq!(
+        c.list("secrets", "denied/").await.unwrap_err(),
+        VaultError::Forbidden
+    );
+    assert_eq!(
+        c.list("secrets", "sealed/").await.unwrap_err(),
+        VaultError::Transient {
+            status: 503,
+            message: String::new(),
+            retry_after: None,
+        }
+    );
+}
+
+#[tokio::test]
+async fn looping_key_stops_the_crawl() {
+    let server = MockServer::start().await;
+    // Every directory holds `a/`: a/, a/a/, a/a/a/, ... without end.
+    Mock::given(method("LIST"))
+        .and(wiremock::matchers::path_regex(
+            r"^/v1/secrets/metadata(/a)*$",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"keys": ["a/"]}})))
+        .mount(&server)
+        .await;
+    let err = crawler::crawl(client(&server), plan_at(""), Limits::concurrency(4), |_| {})
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::CrawlTooLarge(_)), "{err:?}");
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.len() <= 70,
+        "{} requests for a 64-level cap",
+        requests.len()
+    );
+}

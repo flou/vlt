@@ -233,6 +233,28 @@ pub fn seeds_from_acl(acl: &Value, mounts: &[String]) -> Vec<DirRef> {
     seeds
 }
 
+/// Deepest directory a crawl follows, in segments below the mount. Real trees
+/// are a handful of levels deep; the cap stops a key that loops (`a/` holding
+/// `a/`) or a server that invents levels.
+const MAX_DEPTH: usize = 64;
+/// Most directories and secrets a crawl holds at once. Far above any real KV
+/// store, it bounds memory and requests against an endless or hostile tree.
+const MAX_PATHS: usize = 5_000_000;
+
+/// The crawl's size caps; a struct so tests can use tiny ones.
+#[derive(Debug, Clone, Copy)]
+struct Caps {
+    max_depth: usize,
+    max_paths: usize,
+}
+
+impl Caps {
+    const DEFAULT: Self = Self {
+        max_depth: MAX_DEPTH,
+        max_paths: MAX_PATHS,
+    };
+}
+
 /// Breadth-first crawl from `plan.seeds`, within `limits`, each directory
 /// listed once. A directory the token may not list (403) is recorded in
 /// `Index::unlisted`. Transient errors (429, 5xx) are retried; any error left
@@ -245,6 +267,16 @@ pub async fn crawl(
     client: Arc<VaultClient>,
     plan: Plan,
     limits: Limits,
+    on_progress: impl FnMut(Progress),
+) -> Result<Index, VaultError> {
+    crawl_capped(client, plan, limits, Caps::DEFAULT, on_progress).await
+}
+
+async fn crawl_capped(
+    client: Arc<VaultClient>,
+    plan: Plan,
+    limits: Limits,
+    caps: Caps,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Index, VaultError> {
     let mut pending: VecDeque<DirRef> = plan.seeds.into_iter().collect();
@@ -291,6 +323,12 @@ pub async fn crawl(
                     }
                     let path = format!("{}{}", dir.dir, key);
                     if key.ends_with('/') {
+                        if path.matches('/').count() > caps.max_depth {
+                            return Err(VaultError::CrawlTooLarge(format!(
+                                "directories nested deeper than {} levels under {}{}",
+                                caps.max_depth, dir.mount, dir.dir
+                            )));
+                        }
                         pending.push_back(DirRef {
                             mount: dir.mount.clone(),
                             dir: path,
@@ -308,6 +346,12 @@ pub async fn crawl(
                 unlisted.push(dir);
             }
             Err(e) => return Err(e),
+        }
+        if visited.len() + pending.len() + entries.len() > caps.max_paths {
+            return Err(VaultError::CrawlTooLarge(format!(
+                "more than {} directories and secrets",
+                caps.max_paths
+            )));
         }
         if throttle.due(Instant::now()) {
             on_progress(progress);
@@ -392,5 +436,58 @@ mod tests {
     #[test]
     fn root_token_needs_no_acl_seeds() {
         assert!(seeds_from_acl(&json!({"root": true}), &["secrets".into()]).is_empty());
+    }
+
+    async fn wide_tree() -> (wiremock::MockServer, Arc<VaultClient>) {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let server = MockServer::start().await;
+        Mock::given(method("LIST"))
+            .and(path("/v1/secrets/metadata"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(json!({"data": {"keys": ["a", "b", "c", "d", "e"]}})),
+            )
+            .mount(&server)
+            .await;
+        let client = VaultClient::new(
+            &server.uri(),
+            secrecy::SecretString::from("t".to_owned()),
+            None,
+        )
+        .unwrap();
+        (server, Arc::new(client))
+    }
+
+    fn root_plan() -> Plan {
+        plan_from_roots(&["secrets".into()])
+    }
+
+    #[tokio::test]
+    async fn crawl_stops_past_the_path_cap() {
+        let (_server, client) = wide_tree().await;
+        let caps = Caps {
+            max_depth: 64,
+            max_paths: 3,
+        };
+        let err = crawl_capped(client, root_plan(), Limits::concurrency(2), caps, |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VaultError::CrawlTooLarge(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn crawl_within_the_caps_succeeds() {
+        let (_server, client) = wide_tree().await;
+        let index = crawl_capped(
+            client,
+            root_plan(),
+            Limits::concurrency(2),
+            Caps::DEFAULT,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(index.entries.len(), 5);
     }
 }

@@ -42,6 +42,10 @@ Press `L` to see these counts per endpoint for the current profile.
 | 429, 500, 502, 503, 504 | `vault returned <status>: <message>` | the crawl retries the request up to three times, honouring `Retry-After` (at most 30 s), then stops; the previous index is kept |
 | connection failure | `vault unreachable` | stops the crawl |
 | 3xx redirect | `vault redirected to <origin>` | stops the crawl; vlt never follows redirects |
+| response body over 32 MiB | `vault response larger than 32 MiB` | stops the crawl; the previous index is kept |
+| directories nested deeper than 64 levels, or over 5 million directories and secrets in one crawl | `crawl stopped: <reason>` | stops the crawl; the previous index is kept |
 | anything else | `vault returned <status>: <message>` | stops the crawl |
+
+vlt reads at most 32 MiB of any response, and 64 KiB of an error body (only its `errors` messages are used; a longer one is shown without a message). The depth and size caps stop a looping key (`a/` inside `a/`) or a hostile server from making a crawl grow without end.
 
 vlt refuses, without sending anything, a path with a `.` or `..` segment or a control character (a tab or newline, say, from a `%09` in a pasted link): such a request would reach a different path than the one shown. It shows `invalid path`, and the crawler skips listed keys like that.

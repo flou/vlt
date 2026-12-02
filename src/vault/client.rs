@@ -14,6 +14,13 @@ use serde_json::Value;
 use super::VaultError;
 use super::stats::{Endpoint, RequestStats};
 
+/// Largest successful response vlt will buffer. Real answers (a big directory
+/// listing, the resultant ACL) are a few MiB at most; the cap only stops a
+/// hostile or broken server from making vlt allocate without end.
+const MAX_BODY: usize = 32 * 1024 * 1024;
+/// Largest error body vlt will read. Only the short `errors` strings are used.
+const MAX_ERROR_BODY: usize = 64 * 1024;
+
 #[derive(Debug, Clone, Copy)]
 enum Verb {
     Get,
@@ -220,7 +227,7 @@ impl VaultClient {
         if let Some(ns) = &self.namespace {
             req = req.header("X-Vault-Namespace", ns);
         }
-        let resp = req
+        let mut resp = req
             .send()
             .await
             .map_err(|e| VaultError::Unreachable(error_chain(&e)))?;
@@ -232,15 +239,19 @@ impl VaultClient {
             if status == StatusCode::NO_CONTENT {
                 return Ok(Value::Null);
             }
-            return resp.json().await.map_err(|e| VaultError::Other {
+            let body = read_limited(&mut resp, MAX_BODY).await?;
+            return serde_json::from_slice(&body).map_err(|e| VaultError::Other {
                 status: status.as_u16(),
                 message: format!("invalid JSON response: {e}"),
             });
         }
         let retry_after = retry_after(resp.headers());
-        let message = resp
-            .json::<ErrorBody>()
+        // An oversized or unreadable error body only loses the message: the
+        // status alone decides how the error is classified.
+        let message = read_limited(&mut resp, MAX_ERROR_BODY)
             .await
+            .ok()
+            .and_then(|b| serde_json::from_slice::<ErrorBody>(&b).ok())
             .map(|b| b.errors.join("; "))
             .unwrap_or_default();
         Err(match status {
@@ -425,6 +436,28 @@ impl VaultClient {
     }
 }
 
+/// Read the body of `resp`, giving up as soon as it passes `limit` bytes. The
+/// `Content-Length` check refuses an honest oversized body without reading it;
+/// the running total covers chunked bodies and a header that lies.
+async fn read_limited(resp: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, VaultError> {
+    let too_large = || VaultError::ResponseTooLarge { limit };
+    if resp.content_length().is_some_and(|n| n > limit as u64) {
+        return Err(too_large());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| VaultError::Unreachable(error_chain(&e)))?
+    {
+        if body.len() + chunk.len() > limit {
+            return Err(too_large());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 /// Where a redirect points, as `scheme://host:port`: enough to fix the address,
 /// without echoing a path or query the server chose.
 fn redirect_origin(resp: &reqwest::Response) -> String {
@@ -459,4 +492,45 @@ fn error_chain(err: &dyn std::error::Error) -> String {
         source = s.source();
     }
     msg
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+
+    /// A chunked body has no `Content-Length`, so only the running total can
+    /// stop it; wiremock always sets the header, hence a raw socket.
+    #[tokio::test]
+    async fn chunked_body_past_the_cap_is_refused() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = "HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            let chunk = format!("{:x}\r\n{}\r\n", 64 * 1024, "x".repeat(64 * 1024));
+            // Stops when the client hangs up after refusing the body.
+            for _ in 0..(MAX_BODY / (64 * 1024) + 8) {
+                if sock.write_all(chunk.as_bytes()).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let client = VaultClient::new(
+            &format!("http://{addr}"),
+            SecretString::from("t".to_owned()),
+            None,
+        )
+        .unwrap();
+        let err = client.list("secrets", "big/").await.unwrap_err();
+        assert!(
+            matches!(err, VaultError::ResponseTooLarge { .. }),
+            "{err:?}"
+        );
+    }
 }
