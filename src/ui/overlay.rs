@@ -5,7 +5,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph};
 
 use super::{DIM, SELECTED, accent};
-use crate::app::App;
+use crate::app::{App, Mode};
 use crate::keymap::{Context, Keymap};
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -116,17 +116,40 @@ fn section(title: &str) -> Line<'static> {
     )
 }
 
-/// The help body, generated from the keymap in effect.
-pub fn help_lines(keymap: &Keymap) -> Vec<Line<'static>> {
-    let mut lines = vec![section("Search query")];
-    lines.extend(QUERY_KEYS.iter().map(|(k, w)| key_row(k, w)));
-    for context in Context::ALL {
-        lines.push(Line::raw(""));
+/// The help body, generated from the keymap in effect. The keys of the screen the user
+/// came from come first, so the popup answers "what can I do here" without scrolling.
+pub fn help_lines(keymap: &Keymap, mode: Mode) -> Vec<Line<'static>> {
+    let here = match mode {
+        Mode::Detail => Context::Detail,
+        Mode::Search | Mode::Browse => Context::List,
+    };
+    let mut lines = Vec::new();
+    let query = |lines: &mut Vec<Line<'static>>| {
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
+        lines.push(section("Search query"));
+        lines.extend(QUERY_KEYS.iter().map(|(k, w)| key_row(k, w)));
+    };
+    let context = |lines: &mut Vec<Line<'static>>, context: Context| {
+        if !lines.is_empty() {
+            lines.push(Line::raw(""));
+        }
         lines.push(section(context.title()));
         for (action, keys) in keymap.bindings(context) {
             let keys: Vec<String> = keys.iter().map(|k| k.short()).collect();
             lines.push(key_row(&keys.join(" "), action.description_in(context)));
         }
+    };
+    if mode == Mode::Search {
+        query(&mut lines);
+    }
+    context(&mut lines, here);
+    for other in Context::ALL.into_iter().filter(|c| *c != here) {
+        context(&mut lines, other);
+    }
+    if mode != Mode::Search {
+        query(&mut lines);
     }
     lines.push(Line::raw(""));
     lines.push(Line::styled(
@@ -138,7 +161,7 @@ pub fn help_lines(keymap: &Keymap) -> Vec<Line<'static>> {
 
 /// Draws the help scrolled by `scroll` lines; returns its body height and line count.
 pub fn help(f: &mut Frame, area: Rect, app: &App, scroll: usize) -> (usize, usize) {
-    let lines = help_lines(&app.keymap);
+    let lines = help_lines(&app.keymap, app.mode);
     let count = lines.len();
     let popup = centered(area, 84, count as u16 + 2);
     let height = popup.height.saturating_sub(2) as usize;
@@ -157,4 +180,20 @@ pub fn help(f: &mut Frame, area: Rect, app: &App, scroll: usize) -> (usize, usiz
         popup,
     );
     (height, count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn first_section(mode: Mode) -> String {
+        help_lines(&Keymap::default(), mode)[0].to_string()
+    }
+
+    #[test]
+    fn help_starts_with_the_keys_of_the_screen_it_was_opened_from() {
+        assert_eq!(first_section(Mode::Search), "Search query");
+        assert_eq!(first_section(Mode::Browse), "Results and browser");
+        assert_eq!(first_section(Mode::Detail), "Secret");
+    }
 }
