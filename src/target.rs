@@ -80,28 +80,44 @@ fn parse_any(input: &str, known: &impl Known) -> Option<Target> {
 /// `…/kv/list/<dir>/`, and the older UI's `…/<mount>/show/<path>` and `…/list/<dir>/`.
 fn from_ui_url(rest: &str, known: &impl Known) -> Option<Target> {
     let rest = rest.split(['?', '#']).next().unwrap_or_default();
-    let (mount, rest) = rest.split_once('/').unwrap_or((rest, ""));
-    let mount = decode(mount);
-    let rest = decode(rest);
-    let rest = rest.strip_prefix("kv/").unwrap_or(&rest);
-    if rest.is_empty() || rest == "kv" || rest == "list" {
-        return Some(Target::Dir {
-            mount,
-            dir: String::new(),
-        });
-    }
-    if let Some(dir) = rest.strip_prefix("list/") {
-        return Some(dir_target(mount, dir));
-    }
-    let path = rest
-        .strip_prefix("show/")
-        .or_else(|| rest.strip_prefix("edit/"))
-        .unwrap_or(rest);
-    let path = ["/details", "/metadata/edit", "/metadata", "/paths", "/edit"]
-        .iter()
-        .find_map(|suffix| path.strip_suffix(suffix))
-        .unwrap_or(path);
-    Some(classify(mount, path, known))
+    // Split on the raw `/` first: an encoded `%2F` belongs to a name, and only a real
+    // `/` is structure. Each part is decoded after it has been told apart.
+    let mut segments = rest.split('/');
+    let mount = decode(segments.next().unwrap_or_default());
+    let segments: Vec<&str> = segments.collect();
+    let join = |parts: &[&str]| {
+        parts
+            .iter()
+            .map(|p| decode(p))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let path = match segments.as_slice() {
+        [] | [""] | ["kv"] | ["kv", "list"] | ["list"] => {
+            return Some(Target::Dir {
+                mount,
+                dir: String::new(),
+            });
+        }
+        ["kv", "list", dir @ ..] | ["list", dir @ ..] => {
+            return Some(dir_target(mount, &join(dir)));
+        }
+        // The older UI's pages have no suffix, so `show/app/edit` is the secret `app/edit`.
+        ["show", path @ ..] | ["edit", path @ ..] => join(path),
+        ["kv", path @ ..] | path => join(strip_page_suffix(path)),
+    };
+    Some(classify(mount, &path, known))
+}
+
+/// Drop the page name the KV UI appends to a secret's path (`…/details`), keeping at
+/// least one segment so a secret that is itself called `details` survives.
+fn strip_page_suffix<'a>(segments: &'a [&'a str]) -> &'a [&'a str] {
+    let n = match segments {
+        [.., _, "metadata", "edit"] => 2,
+        [.., _, "details" | "metadata" | "paths" | "edit"] => 1,
+        _ => 0,
+    };
+    &segments[..segments.len() - n]
 }
 
 /// `vault kv get [-flags] [-mount=m] path`, `vault kv list …`, `vault kv metadata get …`,
@@ -397,6 +413,48 @@ mod tests {
         assert_eq!(
             parse("https://v.example/ui/vault/secrets/secrets/kv/list", &k),
             dir("secrets", "")
+        );
+    }
+
+    #[test]
+    fn ui_urls_keep_names_that_look_like_markers() {
+        let k = idx();
+        let ui = "https://v.example/ui/vault/secrets";
+        // An encoded `/` is part of the name, not a structural separator.
+        assert_eq!(
+            parse(&format!("{ui}/secrets/kv/list%2Fx/details"), &k),
+            secret("secrets", "list/x")
+        );
+        assert_eq!(
+            parse(&format!("{ui}/secrets/kv/show%2Fx"), &k),
+            secret("secrets", "show/x")
+        );
+        // Names that end like a page suffix.
+        for name in ["app/edit", "app/details", "app/metadata", "app/paths"] {
+            let enc = name.replace('/', "%2F");
+            assert_eq!(
+                parse(&format!("{ui}/secrets/kv/{enc}/details"), &k),
+                secret("secrets", name),
+                "{name}"
+            );
+            assert_eq!(
+                parse(&format!("{ui}/secrets/kv/{enc}"), &k),
+                secret("secrets", name),
+                "{name}"
+            );
+            assert_eq!(
+                parse(&format!("{ui}/secrets/show/{name}"), &k),
+                secret("secrets", name),
+                "{name}"
+            );
+        }
+        assert_eq!(
+            parse(&format!("{ui}/secrets/kv/app%2Fother/metadata/edit"), &k),
+            secret("secrets", "app/other")
+        );
+        assert_eq!(
+            parse(&format!("{ui}/secrets/kv/list/a%20b/"), &k),
+            dir("secrets", "a b/")
         );
     }
 
