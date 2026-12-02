@@ -7,6 +7,7 @@ use secrecy::SecretString;
 
 use super::*;
 use crate::index::DirRef;
+use crate::index::crawler::Progress;
 use crate::vault::{SecretData, VaultError};
 
 pub(super) fn entry(path: &str) -> SecretEntry {
