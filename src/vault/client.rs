@@ -67,6 +67,46 @@ pub struct VersionMeta {
     pub destroyed: bool,
 }
 
+/// The server behind the address: HashiCorp Vault or its fork OpenBao. They share
+/// the API vlt uses, but not the web UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Flavor {
+    Vault,
+    OpenBao,
+}
+
+/// What `sys/seal-status` tells about the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerInfo {
+    pub flavor: Flavor,
+    /// As the server reports it, e.g. `1.15.2+ent` or `2.7.3`.
+    pub version: Option<String>,
+}
+
+impl ServerInfo {
+    /// Major and minor version: `1.15.2+ent` gives `(1, 15)`.
+    pub fn release(&self) -> Option<(u64, u64)> {
+        let version = self.version.as_deref()?.trim_start_matches('v');
+        let mut parts = version.split(['.', '-', '+']);
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        Some((major, minor))
+    }
+}
+
+impl std::fmt::Display for ServerInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self.flavor {
+            Flavor::Vault => "Vault",
+            Flavor::OpenBao => "OpenBao",
+        };
+        match &self.version {
+            Some(v) => write!(f, "{name} {v}"),
+            None => write!(f, "{name}, version unknown"),
+        }
+    }
+}
+
 pub struct VaultClient {
     http: reqwest::Client,
     base: Url,
@@ -213,6 +253,26 @@ impl VaultClient {
             .map(Duration::from_secs);
         let display_name = data["display_name"].as_str().unwrap_or("token").to_owned();
         Ok(TokenInfo { display_name, ttl })
+    }
+
+    /// Which server this is (`GET sys/seal-status`). The endpoint needs no token,
+    /// answers on standby nodes too, and reads nothing from the secret stores.
+    /// Neither server names itself, so the fields tell: OpenBao reports a
+    /// `commit_date` where Vault reports a `build_date`.
+    pub async fn server_info(&self) -> Result<ServerInfo, VaultError> {
+        let body = self
+            .request(Verb::Get, Endpoint::SealStatus, "sys/seal-status")
+            .await?;
+        let flavor = if body.get("commit_date").is_some() {
+            Flavor::OpenBao
+        } else {
+            Flavor::Vault
+        };
+        let version = body["version"]
+            .as_str()
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned);
+        Ok(ServerInfo { flavor, version })
     }
 
     /// KV v2 mounts visible to the token (`GET sys/internal/ui/mounts`),

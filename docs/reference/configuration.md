@@ -53,6 +53,7 @@ One table per Vault server. Order matters only as the last fallback of [profile 
 | `roots` | array of strings | no | Crawl only these `mount/dir` subtrees, instead of discovering mounts and ACL starting points. The first segment is the mount. |
 | `token_file` | path | no | Read the token from this file. `~` is expanded. Takes precedence over every other token source. |
 | `color` | string | no | Accent colour for this profile: a name (`red`, `light-blue`, …) or `"#rrggbb"`. |
+| `web_ui` | string | no | Shape of the web UI links vlt copies and opens: `"kv"` for Vault 1.15 and later (`…/kv/<path>/details`), `"legacy"` for OpenBao and older Vault (`…/show/<path>`). Unset, vlt asks the server with `GET sys/seal-status` and picks; if the server doesn't answer, `"kv"`. |
 | `refresh_secs` | integer | no | Overrides the top-level value for this profile. |
 | `clipboard_clear_secs` | integer | no | Overrides the top-level value for this profile. |
 | `concurrency` | integer | no | Overrides the top-level value for this profile. |

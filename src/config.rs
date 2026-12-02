@@ -12,6 +12,7 @@
 //! # roots = ["secrets/apps"]   # crawl only these subtrees
 //! # token_file = "~/.vault-token-staging"
 //! # color = "red"                  # accent colour: a name or "#rrggbb"
+//! # web_ui = "legacy"              # web UI links; unset, asked of the server
 //! # refresh_secs = 600             # any of the three top-level settings
 //! #                                # above can be overridden per profile
 //!
@@ -30,6 +31,7 @@ use serde::{Deserialize, Deserializer};
 use crate::index::Scope;
 use crate::index::crawler;
 use crate::keymap::{self, Keymap, UserKeys};
+use crate::share::WebUi;
 
 /// The commented config `vlt init-config` writes.
 pub const EXAMPLE: &str = include_str!("config.example.toml");
@@ -56,6 +58,9 @@ pub struct Profile {
     pub clipboard_clear_secs: Option<u64>,
     #[serde(default)]
     pub concurrency: Option<usize>,
+    /// The web UI's URL shape; unset, vlt asks the server which one it has.
+    #[serde(default)]
+    pub web_ui: Option<WebUi>,
     /// Set by `--path`, never from the file: unlike `roots`, which only picks
     /// where the crawl starts, a scope also refuses reads outside it.
     #[serde(skip)]
@@ -241,6 +246,7 @@ fn adhoc(addr: &str) -> Profile {
         refresh_secs: None,
         clipboard_clear_secs: None,
         concurrency: None,
+        web_ui: None,
         scope: None,
     }
 }
@@ -595,6 +601,18 @@ mod tests {
         assert_eq!(c.refresh(), Duration::from_secs(600));
         assert_eq!(c.clipboard_clear(), Duration::from_secs(20));
         assert_eq!(c.concurrency(), 6);
+    }
+
+    #[test]
+    fn web_ui_override() {
+        let c = file("[[profile]]\nname = \"x\"\naddr = \"http://v\"\nweb_ui = \"legacy\"");
+        assert_eq!(c.profiles[0].web_ui, Some(WebUi::Legacy));
+        assert!(
+            toml::from_str::<FileConfig>(
+                "[[profile]]\nname = \"x\"\naddr = \"http://v\"\nweb_ui = \"bao\""
+            )
+            .is_err()
+        );
     }
 
     #[test]

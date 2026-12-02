@@ -27,7 +27,7 @@ The options apply to every command and can come before or after it (`vlt -p prod
 | `run` | Open the TUI (the default). |
 | `ls` | Crawl once, print every indexed path (`mount/path`) to stdout, report the request count and timing on stderr, and exit. Doesn't open the TUI or use the cached index. `--print-index` is an older spelling of it. |
 | `check` | Check the starting profile without opening the TUI: config, token, access to Vault. See [below](#vlt-check). |
-| `open <TARGET>` | Open the Vault web UI on a secret or directory, and print the URL. `TARGET` is anything the `:` prompt takes: `mount/path`, `mount/dir/`, an API path, a `vault kv` command or a web UI URL. The saved index of the starting profile tells a secret from a directory; without one, a trailing `/` means a directory. Honours `--path`. Sends nothing to Vault. |
+| `open <TARGET>` | Open the Vault web UI on a secret or directory, and print the URL. `TARGET` is anything the `:` prompt takes: `mount/path`, `mount/dir/`, an API path, a `vault kv` command or a web UI URL. The saved index of the starting profile tells a secret from a directory; without one, a trailing `/` means a directory. Honours `--path`. Reads nothing from Vault: its only request is `sys/seal-status`, without a token, to pick the URL shape of Vault or OpenBao (skipped when the profile sets `web_ui`). |
 | `keys` | Print every action with its keys, per context, as `[keys.*]` tables to copy into the config, with your remapping applied. Needs no Vault address. |
 | `completions <SHELL>` | Print the completion script for `bash`, `elvish`, `fish`, `powershell` or `zsh`, e.g. `vlt completions zsh > ~/.zfunc/_vlt`. |
 | `init-config [--force]` | Write a commented example config to the `--config` path, else `$XDG_CONFIG_HOME/vlt/config.toml`, else `~/.config/vlt/config.toml`. An existing file is an error unless `--force`. Needs no Vault address. |
@@ -40,7 +40,8 @@ Prints one line per step and stops at the first that fails:
 2. `profile`: the starting profile, its address and namespace.
 3. `token`: where the token came from (`token_file`, `VAULT_TOKEN`, the token helper or `~/.vault-token`; see [Token lookup](configuration.md#token-lookup)). The token itself is never printed.
 4. `account`: the token's display name and remaining TTL, from `lookup-self`.
-5. `mounts` and `crawl`: the KV v2 mounts the token sees and the number of starting points of a crawl; or, for a profile with `roots`, those roots.
+5. `server`: Vault or OpenBao and its version, from `seal-status`, and the web UI links vlt builds for it (`kv` or `legacy`). An unknown server does not fail the check.
+6. `mounts` and `crawl`: the KV v2 mounts the token sees and the number of starting points of a crawl; or, for a profile with `roots`, those roots.
 
 It sends no `LIST` and reads no secret: see [Vault requests](vault-requests.md#how-often).
 

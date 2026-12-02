@@ -34,6 +34,10 @@ addr = "https://vault.staging.example"   # required: the server address
 # Accent colour, to tell servers apart: a name ("red", "light-blue") or "#rrggbb".
 # color = "green"
 
+# Shape of web UI links: "kv" (Vault 1.15 and later) or "legacy" (OpenBao and
+# older Vault). Unset, vlt asks the server (GET sys/seal-status) and picks.
+# web_ui = "kv"
+
 # The three top-level settings can be overridden per profile.
 # refresh_secs = 600
 # clipboard_clear_secs = 10

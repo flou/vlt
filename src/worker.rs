@@ -7,6 +7,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use crate::config::{self, Profile};
 use crate::index::crawler::{self, Progress};
 use crate::index::{Index, SecretEntry};
+use crate::share::WebUi;
 use crate::vault::{
     Endpoint, RequestStats, SecretData, SecretMeta, TokenInfo, VaultClient, VaultError,
 };
@@ -16,6 +17,8 @@ pub enum Command {
     /// Re-read the token from disk, env or token helper (after `vault login`).
     ReloadToken,
     CheckToken,
+    /// Find which web UI the server has, for the links vlt builds.
+    DetectWebUi,
     Crawl,
     ReadSecret {
         generation: u64,
@@ -28,6 +31,7 @@ pub enum Command {
 #[derive(Debug)]
 pub enum AppEvent {
     Token(Result<TokenInfo, VaultError>),
+    WebUi(WebUi),
     CrawlProgress(Progress),
     CrawlDone(Result<Index, VaultError>),
     Secret {
@@ -52,6 +56,29 @@ fn client_with(
 ) -> Result<VaultClient, VaultError> {
     let token = token.unwrap_or_else(|| secrecy::SecretString::from(String::new()));
     VaultClient::new(&profile.addr, token, profile.namespace.clone())
+}
+
+/// The web UI links for `profile`: its `web_ui` setting, else what the server says it
+/// is. When the server does not say, the links are those of the current Vault.
+pub async fn web_ui(profile: &Profile, client: &VaultClient) -> WebUi {
+    match profile.web_ui {
+        Some(ui) => ui,
+        None => detect_web_ui(client).await,
+    }
+}
+
+async fn detect_web_ui(client: &VaultClient) -> WebUi {
+    match client.server_info().await {
+        Ok(server) => {
+            let ui = WebUi::for_server(&server);
+            tracing::info!("server is {server}: {} web UI links", ui.name());
+            ui
+        }
+        Err(e) => {
+            tracing::warn!("could not tell Vault from OpenBao ({e}): kv web UI links");
+            WebUi::Kv
+        }
+    }
 }
 
 /// Spawns the worker for `profile`, counting its requests into `stats`. Dropping the
@@ -85,6 +112,11 @@ pub fn spawn(
                 client = connect().await;
                 continue;
             }
+            // A configured web UI needs no client, not even a valid one.
+            if let (Command::DetectWebUi, Some(ui)) = (&cmd, profile.web_ui) {
+                let _ = events.send(AppEvent::WebUi(ui));
+                continue;
+            }
             let client = match &client {
                 Ok(c) => Arc::clone(c),
                 Err(e) => {
@@ -115,6 +147,7 @@ pub fn spawn(
             tokio::spawn(async move {
                 let event = match cmd {
                     Command::CheckToken => AppEvent::Token(client.lookup_self().await),
+                    Command::DetectWebUi => AppEvent::WebUi(detect_web_ui(&client).await),
                     Command::Crawl => {
                         let started = std::time::Instant::now();
                         // Only the crawl sends LIST, and one crawl runs at a time, so the
@@ -175,6 +208,7 @@ async fn crawl(
 fn failure(cmd: Command, err: VaultError) -> AppEvent {
     match cmd {
         Command::CheckToken | Command::ReloadToken => AppEvent::Token(Err(err)),
+        Command::DetectWebUi => AppEvent::WebUi(WebUi::default()),
         Command::Crawl => AppEvent::CrawlDone(Err(err)),
         Command::ReadSecret { generation, entry } => AppEvent::Secret {
             generation,

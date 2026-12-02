@@ -38,4 +38,4 @@ vlt open 'vault kv get -mount=secrets app/prd/db'
 vlt -p prod open secrets/app/prd/
 ```
 
-It prints the web UI URL and opens it. It sends nothing to Vault: the starting profile's saved index tells a secret from a directory, and without one a trailing `/` means a directory.
+It prints the web UI URL and opens it. It reads nothing from Vault: the starting profile's saved index tells a secret from a directory, and without one a trailing `/` means a directory. It only asks the server whether it is Vault or OpenBao, whose web UIs take different URLs; set [`web_ui`](../reference/configuration.md#profile) in the profile to skip that.

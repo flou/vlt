@@ -56,10 +56,21 @@ async fn healthy_profile() {
         json!({"data": {"root": true}}),
     )
     .await;
+    get(
+        &server,
+        "/v1/sys/seal-status",
+        200,
+        json!({"version": "2.7.3", "commit_date": "2026-11-19T20:06:41Z"}),
+    )
+    .await;
     let (verdict, out) = report(&server, token(Some("s.good"))).await;
     assert_eq!(verdict, Verdict::Ok, "{out}");
     assert!(out.contains("token    from VAULT_TOKEN"), "{out}");
     assert!(out.contains("account  oidc-me, expires in 2h00m"), "{out}");
+    assert!(
+        out.contains("server   OpenBao 2.7.3, legacy web UI links"),
+        "{out}"
+    );
     assert!(out.contains("mounts   secret\n"), "{out}");
     assert!(!out.contains("s.good"), "the token must never be printed");
 }
@@ -113,6 +124,11 @@ async fn forbidden_mounts_suggest_roots() {
     assert_eq!(verdict, Verdict::Failed);
     assert_eq!(verdict.exit_code(), 1);
     assert!(out.contains("account  t, never expires"), "{out}");
+    // No seal-status mock: an unknown server does not fail the check.
+    assert!(
+        out.contains("server   unknown (not found), kv web UI links"),
+        "{out}"
+    );
     assert!(out.contains("mounts   FAIL permission denied"), "{out}");
     assert!(out.contains("`roots`"), "{out}");
 }

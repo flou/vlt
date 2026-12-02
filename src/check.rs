@@ -8,6 +8,7 @@ use secrecy::SecretString;
 
 use crate::config::{Config, FoundToken};
 use crate::index::crawler;
+use crate::share::WebUi;
 use crate::ui::text;
 use crate::vault::{VaultClient, VaultError};
 
@@ -82,6 +83,18 @@ pub async fn run(
                 VaultError::Unauthenticated => Verdict::Unusable,
                 _ => Verdict::Failed,
             });
+        }
+    }
+
+    // Only the web UI links depend on it, so a failure is no reason to fail the check.
+    match client.server_info().await {
+        Ok(server) => {
+            let ui = profile.web_ui.unwrap_or_else(|| WebUi::for_server(&server));
+            writeln!(out, "server   {server}, {} web UI links", ui.name())?;
+        }
+        Err(e) => {
+            let ui = profile.web_ui.unwrap_or_default();
+            writeln!(out, "server   unknown ({e}), {} web UI links", ui.name())?;
         }
     }
 

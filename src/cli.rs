@@ -41,7 +41,7 @@ pub enum Command {
     /// Check the profile's config, token and access to Vault, without the TUI.
     Check,
     /// Open a path, API path, `vault kv` command or web UI URL in the web UI.
-    /// Sends no request to Vault.
+    /// Reads no secret: at most it asks the server whether it is Vault or OpenBao.
     Open {
         /// What to open, e.g. `secret/app/db` or `secret/app/` for a directory.
         target: String,

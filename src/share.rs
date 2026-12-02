@@ -2,9 +2,11 @@
 //! fields as JSON or as `KEY=value` lines.
 
 use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
 
 use crate::config::Profile;
 use crate::target::{self, Known, Target};
+use crate::vault::{Flavor, ServerInfo};
 
 /// The `vault kv` command that shows `target`: `get` for a secret, `list` for a
 /// directory.
@@ -29,13 +31,53 @@ pub fn command(target: &Target, namespace: Option<&str>) -> String {
     }
 }
 
-/// The Vault web UI page for `target` (the KV v2 UI of Vault 1.15 and later).
-pub fn ui_url(addr: &str, target: &Target, namespace: Option<&str>) -> String {
+/// Which web UI the server has, which decides what its URLs look like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebUi {
+    /// The KV pages of Vault 1.15 and later: `…/<mount>/kv/<path>/details`.
+    #[default]
+    Kv,
+    /// The older pages, which OpenBao kept: `…/<mount>/show/<path>`.
+    Legacy,
+}
+
+impl WebUi {
+    /// As written in the config's `web_ui`.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Kv => "kv",
+            Self::Legacy => "legacy",
+        }
+    }
+
+    pub fn for_server(server: &ServerInfo) -> Self {
+        match (server.flavor, server.release()) {
+            (Flavor::OpenBao, _) => Self::Legacy,
+            (Flavor::Vault, Some(release)) if release < (1, 15) => Self::Legacy,
+            (Flavor::Vault, _) => Self::Kv,
+        }
+    }
+}
+
+/// The web UI page for `target`.
+pub fn ui_url(addr: &str, target: &Target, namespace: Option<&str>, ui: WebUi) -> String {
     let base = addr.trim_end_matches('/');
-    let page = match target {
-        Target::Secret(e) => format!("{}/kv/{}/details", encode(&e.mount), encode(&e.path)),
-        Target::Dir { mount, dir } if dir.is_empty() => format!("{}/kv/list", encode(mount)),
-        Target::Dir { mount, dir } => format!("{}/kv/list/{}", encode(mount), dir),
+    let page = match (ui, target) {
+        (WebUi::Kv, Target::Secret(e)) => {
+            format!("{}/kv/{}/details", encode(&e.mount), encode(&e.path))
+        }
+        (WebUi::Kv, Target::Dir { mount, dir }) if dir.is_empty() => {
+            format!("{}/kv/list", encode(mount))
+        }
+        (WebUi::Kv, Target::Dir { mount, dir }) => format!("{}/kv/list/{}", encode(mount), dir),
+        // The older UI takes the path with its slashes, one segment after another.
+        (WebUi::Legacy, Target::Secret(e)) => {
+            format!("{}/show/{}", encode(&e.mount), encode_segments(&e.path))
+        }
+        (WebUi::Legacy, Target::Dir { mount, dir }) => {
+            format!("{}/list/{}", encode(mount), encode_segments(dir))
+        }
     };
     let query = namespace
         .map(|ns| format!("?namespace={}", encode(ns)))
@@ -47,7 +89,12 @@ pub fn ui_url(addr: &str, target: &Target, namespace: Option<&str>) -> String {
 /// command or a UI URL), for `vlt open`. `known` tells secrets from directories
 /// when the input does not; a `--path` scope refuses anything outside it, as the
 /// `:` prompt does.
-pub fn ui_url_for(input: &str, profile: &Profile, known: &impl Known) -> Result<String, String> {
+pub fn ui_url_for(
+    input: &str,
+    profile: &Profile,
+    known: &impl Known,
+    ui: WebUi,
+) -> Result<String, String> {
     let target = target::parse(input, known).ok_or_else(|| {
         format!("`{input}` is not a Vault path, `vault kv` command or web UI URL")
     })?;
@@ -63,7 +110,12 @@ pub fn ui_url_for(input: &str, profile: &Profile, known: &impl Known) -> Result<
             ));
         }
     }
-    Ok(ui_url(&profile.addr, &target, profile.namespace.as_deref()))
+    Ok(ui_url(
+        &profile.addr,
+        &target,
+        profile.namespace.as_deref(),
+        ui,
+    ))
 }
 
 /// What stands in for a value that is not revealed.
@@ -198,6 +250,11 @@ pub fn shell_quote(s: &str) -> String {
     }
 }
 
+/// [`encode`] each `/`-separated segment, keeping the slashes.
+fn encode_segments(s: &str) -> String {
+    s.split('/').map(encode).collect::<Vec<_>>().join("/")
+}
+
 /// Percent-encode everything but RFC 3986 unreserved characters (so `/` too).
 fn encode(s: &str) -> String {
     let mut out = String::new();
@@ -250,13 +307,67 @@ mod tests {
     #[test]
     fn urls() {
         assert_eq!(
-            ui_url("https://v.example/", &secret(), None),
+            ui_url("https://v.example/", &secret(), None, WebUi::Kv),
             "https://v.example/ui/vault/secrets/secrets/kv/app%2Fprd%2Fdb/details"
         );
         assert_eq!(
-            ui_url("https://v.example", &dir("app/"), Some("team")),
+            ui_url("https://v.example", &dir("app/"), Some("team"), WebUi::Kv),
             "https://v.example/ui/vault/secrets/secrets/kv/list/app/?namespace=team"
         );
+    }
+
+    #[test]
+    fn legacy_urls() {
+        let url = |target: &Target| ui_url("https://v.example/", target, None, WebUi::Legacy);
+        assert_eq!(
+            url(&secret()),
+            "https://v.example/ui/vault/secrets/secrets/show/app/prd/db"
+        );
+        assert_eq!(
+            url(&dir("app/")),
+            "https://v.example/ui/vault/secrets/secrets/list/app/"
+        );
+        assert_eq!(
+            url(&dir("")),
+            "https://v.example/ui/vault/secrets/secrets/list/"
+        );
+        let odd = Target::Secret(SecretEntry {
+            mount: "secrets".into(),
+            path: "a b/c?d".into(),
+        });
+        assert_eq!(
+            url(&odd),
+            "https://v.example/ui/vault/secrets/secrets/show/a%20b/c%3Fd"
+        );
+    }
+
+    #[test]
+    fn web_ui_follows_the_server() {
+        let server = |flavor, version: &str| ServerInfo {
+            flavor,
+            version: Some(version.into()),
+        };
+        assert_eq!(
+            WebUi::for_server(&server(Flavor::OpenBao, "2.7.3")),
+            WebUi::Legacy
+        );
+        assert_eq!(
+            WebUi::for_server(&server(Flavor::Vault, "2.2.1")),
+            WebUi::Kv
+        );
+        assert_eq!(
+            WebUi::for_server(&server(Flavor::Vault, "1.15.0+ent")),
+            WebUi::Kv
+        );
+        assert_eq!(
+            WebUi::for_server(&server(Flavor::Vault, "1.14.8")),
+            WebUi::Legacy
+        );
+        let unknown = ServerInfo {
+            flavor: Flavor::Vault,
+            version: None,
+        };
+        assert_eq!(WebUi::for_server(&unknown), WebUi::Kv);
     }
 
     #[test]
@@ -269,7 +380,7 @@ mod tests {
         )
         .unwrap();
         let index = crate::index::Index::default();
-        let url = |input: &str, profile: &Profile| ui_url_for(input, profile, &index);
+        let url = |input: &str, profile: &Profile| ui_url_for(input, profile, &index, WebUi::Kv);
         let details = "https://v.example/ui/vault/secrets/secrets/kv/app%2Fprd%2Fdb/details";
         assert_eq!(
             url("secrets/app/prd/db", config.profile()).unwrap(),
@@ -306,8 +417,14 @@ mod tests {
             }
         }
         for target in [secret(), dir("app/"), dir("")] {
-            let url = ui_url("https://v.example", &target, None);
-            assert_eq!(crate::target::parse(&url, &NoIndex), Some(target.clone()));
+            for ui in [WebUi::Kv, WebUi::Legacy] {
+                let url = ui_url("https://v.example", &target, None, ui);
+                assert_eq!(
+                    crate::target::parse(&url, &NoIndex),
+                    Some(target.clone()),
+                    "{url}"
+                );
+            }
             let cmd = command(&target, None);
             assert_eq!(crate::target::parse(&cmd, &NoIndex), Some(target));
         }

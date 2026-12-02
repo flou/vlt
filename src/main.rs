@@ -14,13 +14,14 @@ use futures::StreamExt;
 use ratatui::DefaultTerminal;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
+use secrecy::SecretString;
 use vlt::app::{Action, App, Effect, Viewport};
 use vlt::cli::{Cli, Command as Cmd};
 use vlt::clipboard::Clipboard;
 use vlt::config::{self, Config};
 use vlt::index::crawler;
 use vlt::logging::{self, LogHandle};
-use vlt::vault::RequestStats;
+use vlt::vault::{RequestStats, VaultClient};
 use vlt::worker::{self, AppEvent, Command};
 use vlt::{cache, check, share, ui};
 
@@ -62,7 +63,7 @@ async fn main() -> anyhow::Result<()> {
     };
     match cli.action() {
         Cmd::Ls => print_index(&config).await,
-        Cmd::Open { target } => open(&config, target),
+        Cmd::Open { target } => open(&config, target).await,
         Cmd::Check => {
             let found = config::find_token(config.profile());
             let verdict = check::run(&config, found, &mut std::io::stdout()).await?;
@@ -83,14 +84,24 @@ async fn tui(config: Config, no_cache: bool, log: &LogHandle) -> anyhow::Result<
     result
 }
 
-/// `vlt open`: the saved index, when there is one, tells secrets from directories;
-/// nothing is sent to Vault.
-fn open(config: &Config, input: &str) -> anyhow::Result<()> {
+/// `vlt open`: the saved index, when there is one, tells secrets from directories.
+/// The only request is `sys/seal-status`, sent without a token, to learn whether the
+/// server is Vault or OpenBao, unless the profile sets `web_ui`.
+async fn open(config: &Config, input: &str) -> anyhow::Result<()> {
     let profile = config.profile();
     let index = cache::default_dir()
         .and_then(|dir| cache::load(&dir, &profile.cache_name(), &profile.addr))
         .unwrap_or_default();
-    let url = share::ui_url_for(input, profile, &index).map_err(anyhow::Error::msg)?;
+    let client = VaultClient::new(
+        &profile.addr,
+        SecretString::from(String::new()),
+        profile.namespace.clone(),
+    )?;
+    // A server slow to answer should not hold up the browser for long.
+    let ui = tokio::time::timeout(Duration::from_secs(3), worker::web_ui(profile, &client))
+        .await
+        .unwrap_or_default();
+    let url = share::ui_url_for(input, profile, &index, ui).map_err(anyhow::Error::msg)?;
     println!("{url}");
     open_url(&url).with_context(|| format!("opening {url}"))
 }

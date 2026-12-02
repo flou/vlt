@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Endpoint {
     LookupSelf,
+    SealStatus,
     Mounts,
     Acl,
     List,
@@ -18,8 +19,9 @@ pub enum Endpoint {
 }
 
 impl Endpoint {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::LookupSelf,
+        Self::SealStatus,
         Self::Mounts,
         Self::Acl,
         Self::List,
@@ -31,6 +33,7 @@ impl Endpoint {
     pub const fn label(self) -> (&'static str, &'static str) {
         match self {
             Self::LookupSelf => ("GET", "auth/token/lookup-self"),
+            Self::SealStatus => ("GET", "sys/seal-status"),
             Self::Mounts => ("GET", "sys/internal/ui/mounts"),
             Self::Acl => ("GET", "sys/internal/ui/resultant-acl"),
             Self::List => ("LIST", "<mount>/metadata/<dir>/"),
@@ -43,6 +46,7 @@ impl Endpoint {
     pub const fn purpose(self) -> &'static str {
         match self {
             Self::LookupSelf => "token check",
+            Self::SealStatus => "Vault or OpenBao, for web UI links",
             Self::Mounts => "find KV v2 mounts",
             Self::Acl => "find listable paths",
             Self::List => "index crawl, one per directory",

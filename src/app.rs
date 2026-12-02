@@ -15,7 +15,7 @@ use crate::input::{self, Edit, Input};
 use crate::keymap::{Action as KeyAction, Context, Keymap};
 use crate::logging::LogBuffer;
 use crate::search::{Hit, Searcher};
-use crate::share::{self, Format};
+use crate::share::{self, Format, WebUi};
 use crate::target::{self, Target};
 use crate::vault::{RequestStats, SecretData, SecretMeta, TokenInfo, VaultError};
 use crate::worker::{AppEvent, Command};
@@ -216,6 +216,8 @@ pub struct App {
     pub addr: String,
     /// The profile's Vault namespace, for UI URLs and commands.
     pub namespace: Option<String>,
+    /// The server's web UI, for the links to it; Vault 1.15+ until the server says.
+    pub web_ui: WebUi,
     /// The profile's accent colour, in place of Vault's yellow.
     pub accent: Option<ratatui::style::Color>,
     /// Set by `--path`: nothing outside it is opened or browsed.
@@ -282,6 +284,7 @@ impl App {
             active_profile,
             addr,
             namespace: None,
+            web_ui: WebUi::default(),
             accent: None,
             scope: None,
             refresh_every,
@@ -319,9 +322,16 @@ impl App {
             should_quit: false,
         };
         app.install_index(cached.unwrap_or_default());
-        let mut effects = vec![Effect::Send(Command::CheckToken)];
+        let mut effects = vec![
+            Effect::Send(Command::CheckToken),
+            Effect::Send(Command::DetectWebUi),
+        ];
         effects.extend(app.start_crawl(false));
         (app, effects)
+    }
+
+    fn ui_url(&self, target: &Target) -> String {
+        share::ui_url(&self.addr, target, self.namespace.as_deref(), self.web_ui)
     }
 
     /// Confines the session to `scope`; the browser starts at its first root.
@@ -492,6 +502,7 @@ impl App {
                 };
             }
             AppEvent::Token(Err(e)) => self.token = TokenState::Invalid(e.to_string()),
+            AppEvent::WebUi(ui) => self.web_ui = ui,
             AppEvent::CrawlProgress(p) => {
                 if let CrawlState::Running(_) = self.crawl {
                     self.crawl = CrawlState::Running(p);
@@ -829,16 +840,12 @@ impl App {
             }
             KeyAction::CopyUrl => {
                 if let Some(target) = self.current_target() {
-                    return copy(
-                        "URL",
-                        share::ui_url(&self.addr, &target, self.namespace.as_deref()),
-                    );
+                    return copy("URL", self.ui_url(&target));
                 }
             }
             KeyAction::OpenBrowser => {
                 if let Some(target) = self.current_target() {
-                    let url = share::ui_url(&self.addr, &target, self.namespace.as_deref());
-                    return vec![Effect::OpenUrl(url)];
+                    return vec![Effect::OpenUrl(self.ui_url(&target))];
                 }
             }
             _ => {}
@@ -1468,9 +1475,31 @@ mod tests {
             effects.as_slice(),
             [
                 Effect::Send(Command::CheckToken),
+                Effect::Send(Command::DetectWebUi),
                 Effect::Send(Command::Crawl)
             ]
         ));
+    }
+
+    #[test]
+    fn links_follow_the_detected_web_ui() {
+        let (mut app, _) = App::new(
+            vec!["p".into()],
+            0,
+            "https://v.example".into(),
+            Duration::from_secs(60),
+            None,
+        );
+        let target = Target::Dir {
+            mount: "secrets".into(),
+            dir: "app/".into(),
+        };
+        assert!(app.ui_url(&target).contains("/secrets/kv/list/app/"));
+        app.update(Action::Event(AppEvent::WebUi(WebUi::Legacy)));
+        assert_eq!(
+            app.ui_url(&target),
+            "https://v.example/ui/vault/secrets/secrets/list/app/"
+        );
     }
 
     #[test]

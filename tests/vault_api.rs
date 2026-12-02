@@ -6,7 +6,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 use vlt::index::crawler::{self, Plan};
 use vlt::index::{DirRef, SecretEntry};
-use vlt::vault::{Endpoint, RequestStats, VaultClient, VaultError};
+use vlt::vault::{Endpoint, Flavor, RequestStats, VaultClient, VaultError};
 use wiremock::matchers::{header, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -248,6 +248,7 @@ async fn client_only_ever_sends_get_or_list() {
 
     let token = c.lookup_self().await.unwrap();
     assert_eq!(token.display_name, "oidc-me");
+    let _ = c.server_info().await;
     let _ = c.list_kv_mounts().await;
     let _ = c.resultant_acl().await;
     let _ = c.list("secrets", "app/").await;
@@ -266,6 +267,38 @@ async fn client_only_ever_sends_get_or_list() {
             req.method,
             req.url
         );
+    }
+}
+
+/// Bodies trimmed from Vault 2.2.1 and OpenBao 2.7.3 dev servers.
+#[tokio::test]
+async fn server_info_tells_vault_from_openbao() {
+    let cases = [
+        (
+            json!({"type": "shamir", "sealed": false, "version": "2.2.1",
+                   "build_date": "2026-10-22T16:27:49Z", "cluster_name": "vault-cluster-4ec39fad"}),
+            Flavor::Vault,
+            "Vault 2.2.1",
+        ),
+        (
+            json!({"type": "shamir", "sealed": false, "version": "2.7.3",
+                   "commit_date": "2026-11-19T20:06:41Z", "cluster_name": "vault-cluster-c0ef5915"}),
+            Flavor::OpenBao,
+            "OpenBao 2.7.3",
+        ),
+    ];
+    for (body, flavor, shown) in cases {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sys/seal-status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let c = client(&server);
+        let info = c.server_info().await.unwrap();
+        assert_eq!(info.flavor, flavor);
+        assert_eq!(info.to_string(), shown);
+        assert_eq!(c.stats().sent(Endpoint::SealStatus), 1);
     }
 }
 

@@ -7,6 +7,7 @@ vlt sends only `GET` and `LIST` requests, all under `/v1/`, with the headers `X-
 | Request | When | Capability needed | Reads values? |
 |---|---|---|---|
 | `GET auth/token/lookup-self` | at start, on `^R`, on a profile switch | `read` (granted by the `default` policy) | no |
+| `GET sys/seal-status` | at start and on a profile switch, by `vlt check`, and by `vlt open`; never when the profile sets `web_ui` | none: no token needed | no |
 | `GET sys/internal/ui/mounts` | each crawl, unless `roots` is set | none beyond a valid token; vlt keeps the KV v2 mounts | no |
 | `GET sys/internal/ui/resultant-acl` | each crawl, unless `roots` is set | granted by the `default` policy; optional (the crawl falls back to mount roots) | no |
 | `LIST <mount>/metadata/<dir>` | once per directory per crawl | `list` | no |
@@ -17,14 +18,17 @@ vlt sends only `GET` and `LIST` requests, all under `/v1/`, with the headers `X-
 
 | Action | Requests |
 |---|---|
-| Start, `^R`, profile switch | `lookup-self` (`^R` also reloads the token first), then a crawl |
+| Start, `^R`, profile switch | `lookup-self` (`^R` also reloads the token first), then a crawl; at start and on a switch, also `seal-status` |
 | Crawl | `mounts`, `resultant-acl`, then one `LIST` per directory reachable from the starting points, at most `concurrency` at a time |
 | Background refresh | a crawl every `refresh_secs` (default 30 min) |
 | Searching, scrolling, browsing | none |
 | Preview (`v`) | one metadata `GET` per secret the cursor rests on; repeated visits use the copy already fetched until the next `^R` |
 | Opening a secret | one data `GET` |
 | Copying a path, command or URL | none |
-| `vlt check` | `lookup-self`, then `mounts` and `resultant-acl` unless the profile has `roots`; no `LIST` |
+| `vlt check` | `lookup-self`, `seal-status`, then `mounts` and `resultant-acl` unless the profile has `roots`; no `LIST` |
+| `vlt open` | `seal-status`, sent without a token, unless the profile sets `web_ui` |
+
+`seal-status` tells Vault from OpenBao, whose web UIs take different URLs. Neither names itself: OpenBao answers with a `commit_date` field where Vault has `build_date`. See [`web_ui`](configuration.md#profile).
 
 Press `L` to see these counts per endpoint for the current profile.
 
