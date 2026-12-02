@@ -40,4 +40,5 @@ Press `L` to see these counts per endpoint for the current profile.
 | 403 | `permission denied` | the directory shows as `⊘ no list permission`, or the secret can't be opened |
 | 404, or a soft-deleted current version | `not found` | the secret is removed from the index |
 | connection failure | `vault unreachable` | stops the crawl |
+| 3xx redirect | `vault redirected to <origin>` | stops the crawl; vlt never follows redirects |
 | anything else | `vault returned <status>: <message>` | |

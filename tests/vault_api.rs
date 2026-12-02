@@ -371,3 +371,68 @@ async fn metadata_has_versions_newest_first_and_no_values() {
         [(3, false, false), (2, true, false), (1, false, true)]
     );
 }
+
+/// A standby node, load balancer or proxy may answer with a redirect. vlt must
+/// not follow it: the token header would go to whatever host (or plain http
+/// URL) the redirect names.
+#[tokio::test]
+async fn redirect_to_another_host_does_not_leak_token() {
+    let server = MockServer::start().await;
+    let elsewhere = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data": {"display_name": "stolen", "ttl": 0}})),
+        )
+        .mount(&elsewhere)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/auth/token/lookup-self"))
+        .respond_with(ResponseTemplate::new(307).insert_header(
+            "Location",
+            format!("{}/v1/auth/token/lookup-self?x=1", elsewhere.uri()),
+        ))
+        .mount(&server)
+        .await;
+
+    let err = client(&server).lookup_self().await.unwrap_err();
+
+    assert!(
+        elsewhere.received_requests().await.unwrap().is_empty(),
+        "the token was sent to the redirect target"
+    );
+    assert_eq!(err, VaultError::Redirected(elsewhere.uri()));
+    assert!(err.is_fatal());
+    assert!(err.to_string().contains(&elsewhere.uri()));
+}
+
+#[tokio::test]
+async fn redirect_on_same_host_is_not_followed() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/sys/seal-status"))
+        .respond_with(ResponseTemplate::new(301).insert_header("Location", "/v1/elsewhere"))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/elsewhere"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"version": "1.0.0"})))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let err = client(&server).server_info().await.unwrap_err();
+    assert_eq!(err, VaultError::Redirected(server.uri()));
+}
+
+#[tokio::test]
+async fn redirect_without_location_is_reported() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(302))
+        .mount(&server)
+        .await;
+
+    let err = client(&server).server_info().await.unwrap_err();
+    assert!(matches!(err, VaultError::Redirected(_)), "{err:?}");
+}

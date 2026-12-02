@@ -135,6 +135,12 @@ impl VaultClient {
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(20))
             .user_agent(concat!("vlt/", env!("CARGO_PKG_VERSION")))
+            // The token travels in a custom header, which reqwest keeps on
+            // cross-host redirects. Following none means it only ever goes to
+            // the configured address; `send` turns a redirect into an error.
+            .redirect(reqwest::redirect::Policy::none())
+            // Belt and braces: an https address can never fall back to http.
+            .https_only(base.scheme() == "https")
             .build()
             .map_err(|e| VaultError::Unreachable(e.to_string()))?;
         Ok(Self {
@@ -212,6 +218,9 @@ impl VaultClient {
             .await
             .map_err(|e| VaultError::Unreachable(error_chain(&e)))?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(VaultError::Redirected(redirect_origin(&resp)));
+        }
         if status.is_success() {
             if status == StatusCode::NO_CONTENT {
                 return Ok(Value::Null);
@@ -395,6 +404,18 @@ impl VaultClient {
             created_time: data["metadata"]["created_time"].as_str().map(str::to_owned),
         })
     }
+}
+
+/// Where a redirect points, as `scheme://host:port`: enough to fix the address,
+/// without echoing a path or query the server chose.
+fn redirect_origin(resp: &reqwest::Response) -> String {
+    resp.headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|l| l.to_str().ok())
+        .and_then(|l| resp.url().join(l).ok())
+        .map(|u| u.origin().ascii_serialization())
+        .filter(|o| o != "null")
+        .unwrap_or_else(|| "an unknown location".to_owned())
 }
 
 fn error_chain(err: &dyn std::error::Error) -> String {

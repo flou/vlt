@@ -27,6 +27,9 @@ Log in again in another terminal, then press `^R`. If it persists, vlt is probab
 **`vault unreachable: …`**
 The address is wrong, the VPN is down or the certificate is not trusted. Check with `vault status` using the same `VAULT_ADDR`.
 
+**`vault redirected to https://…; vlt does not follow redirects …`**
+The address answered with a redirect, typically a standby node pointing at the active one, or a load balancer or proxy pointing elsewhere. vlt refuses to follow it so that your token is never sent to a server you didn't configure. Set the profile's `address` (or `VAULT_ADDR`) to the server named in the message, if you trust it.
+
 ## The index
 
 **A secret you know exists is missing from search.**

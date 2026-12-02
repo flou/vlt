@@ -35,6 +35,8 @@ vlt finds tokens the way the `vault` CLI does, with one extra guard. `VAULT_TOKE
 
 The token helper gets the same care: vlt runs it with `VAULT_ADDR` set to the profile's address, so a per-server helper returns the right token. Its stdin and stderr are detached so that it can neither wait for input nor draw over the screen.
 
+vlt also never follows an HTTP redirect. The token travels in the `X-Vault-Token` header, and HTTP clients keep custom headers when a redirect sends them to another host, so a standby node, load balancer or proxy answering with a redirect could otherwise pass your token to a different server, or downgrade an `https` address to plain `http`. A redirect is reported as an error naming where it points, and you decide whether to change the address. An `https` address never falls back to `http`.
+
 ## Browsing doesn't read secrets
 
 Search runs on the local index, and the preview reads metadata only. You can therefore look around freely without reading any secret data. See [Audit log footprint](audit-footprint.md).
