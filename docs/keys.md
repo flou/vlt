@@ -46,7 +46,7 @@ A paste (bracketed paste) goes into the text field that has the focus. Anywhere 
 | `refresh` | `ctrl-r` | re-index (and re-read the token from disk) |
 | `copy_path` | `y` `ctrl-y` | copy the selected path |
 | `go` | `:` | go to a pasted path, `vault kv` command or web UI URL |
-| `copy_command` | `Y` | copy the `vault kv get` (or `list`) command |
+| `copy_command` | `Y` | copy the `vault kv get` (or `list`) command (on an open secret `Y` is `show_yaml`: use the palette) |
 | `copy_url` | `U` | copy the Vault web UI URL |
 | `open_browser` | `o` | open in the Vault web UI |
 

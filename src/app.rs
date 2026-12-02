@@ -522,6 +522,21 @@ impl App {
         vec![Effect::Send(Command::ReadMetadata(entry))]
     }
 
+    /// Re-index, and re-read the open secret so the screen matches Vault. Shared by
+    /// the `^R` key and the palette entry so the two cannot drift apart.
+    fn refresh(&mut self) -> Vec<Effect> {
+        let mut effects = self.start_crawl(true);
+        if let Some(entry) = self
+            .detail
+            .as_ref()
+            .filter(|_| self.mode == Mode::Detail)
+            .map(|d| d.entry.clone())
+        {
+            effects.extend(self.open_entry(entry));
+        }
+        effects
+    }
+
     fn start_crawl(&mut self, manual: bool) -> Vec<Effect> {
         if let CrawlState::Running(_) = self.crawl {
             if manual {
@@ -560,6 +575,9 @@ impl App {
             AppEvent::CrawlDone(Ok(index)) => {
                 self.finish_crawl(true);
                 self.crawl_error = None;
+                // Versions may have moved since the previews were fetched, and a
+                // background crawl is the only refresh most sessions ever see.
+                self.metadata.clear();
                 self.replace_index(index);
                 return vec![Effect::SaveCache];
             }
@@ -610,6 +628,13 @@ impl App {
         match result {
             Ok(data) => {
                 detail.table.select((!data.fields.is_empty()).then_some(0));
+                // The secret moved past the version the preview last saw: drop the
+                // stale metadata so the preview fetches it again.
+                if let (Some(Ok(meta)), Some(read)) = (self.metadata.get(&entry), data.version)
+                    && meta.current_version.is_some_and(|seen| seen < read)
+                {
+                    self.metadata.remove(&entry);
+                }
                 detail.state = DetailState::Loaded(data);
                 if std::mem::take(&mut detail.unindexed)
                     && Arc::make_mut(&mut self.index).insert(entry)
@@ -900,18 +925,7 @@ impl App {
             KeyAction::Help => self.help = Some(0),
             KeyAction::Log => self.open_log(),
             KeyAction::Palette => self.open_palette(),
-            KeyAction::Refresh => {
-                let mut effects = self.start_crawl(true);
-                if let Some(entry) = self
-                    .detail
-                    .as_ref()
-                    .filter(|_| self.mode == Mode::Detail)
-                    .map(|d| d.entry.clone())
-                {
-                    effects.extend(self.open_entry(entry));
-                }
-                return effects;
-            }
+            KeyAction::Refresh => return self.refresh(),
             KeyAction::CopyPath => return self.copy_path(),
             KeyAction::Go => self.prompt = Some(Input::default()),
             KeyAction::CopyCommand => {
@@ -1295,10 +1309,6 @@ impl App {
             add("Show as JSON", PaletteCmd::Key(KeyAction::ShowJson));
             add("Show as YAML", PaletteCmd::Key(KeyAction::ShowYaml));
             add(
-                "Copy as vault command",
-                PaletteCmd::Key(KeyAction::CopyCommand),
-            );
-            add(
                 "Copy every field as KEY=value",
                 PaletteCmd::Key(KeyAction::CopyEnv),
             );
@@ -1393,7 +1403,7 @@ impl App {
                 }
             }
             PaletteCmd::CopyPath => return self.copy_path(),
-            PaletteCmd::Refresh => return self.start_crawl(true),
+            PaletteCmd::Refresh => return self.refresh(),
             PaletteCmd::Go => self.prompt = Some(Input::default()),
             PaletteCmd::Key(action) if self.mode == Mode::Detail => {
                 return self.on_detail_action(action);
@@ -2285,6 +2295,126 @@ mod tests {
         assert!(app.metadata.contains_key(&second));
         app.update(key(KeyCode::Char('v')));
         assert!(app.preview_entry().is_none());
+    }
+
+    /// Opens `prd/payments/stripe/webhook` and delivers its (version 3) contents.
+    fn app_with_open_secret() -> App {
+        let mut app = app();
+        type_str(&mut app, "webhook");
+        let generation = read_generation(&app.update(key(KeyCode::Enter)));
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: entry("prd/payments/stripe/webhook"),
+            result: Ok(secret(&[("A", "1")])),
+        }));
+        app
+    }
+
+    fn palette_labels(app: &App) -> Vec<String> {
+        let palette = app.palette.as_ref().expect("palette is open");
+        palette.items.iter().map(|i| i.label.clone()).collect()
+    }
+
+    #[test]
+    fn palette_lists_each_command_once_on_an_open_secret() {
+        let mut app = app_with_open_secret();
+        app.update(ctrl('p'));
+        let labels = palette_labels(&app);
+        let copies = labels
+            .iter()
+            .filter(|l| *l == "Copy as vault command")
+            .count();
+        assert_eq!(copies, 1, "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Show as YAML"));
+    }
+
+    #[test]
+    fn palette_refresh_rereads_the_open_secret_like_ctrl_r() {
+        let mut app = app_with_open_secret();
+        let effects = app.run_palette(PaletteCmd::Refresh);
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Send(Command::Crawl))),
+            "{effects:?}"
+        );
+        assert!(
+            effects
+                .iter()
+                .any(|e| matches!(e, Effect::Send(Command::ReadSecret { .. }))),
+            "{effects:?}"
+        );
+        assert!(matches!(
+            app.detail.as_ref().unwrap().state,
+            DetailState::Loading
+        ));
+    }
+
+    fn meta_at(version: u64) -> Result<SecretMeta, VaultError> {
+        Ok(SecretMeta {
+            current_version: Some(version),
+            ..SecretMeta::default()
+        })
+    }
+
+    #[test]
+    fn any_successful_crawl_clears_cached_preview_metadata() {
+        let mut app = app();
+        app.metadata
+            .insert(entry("prd/payments/stripe/api"), meta_at(1));
+        finish_crawl_with(&mut app, sample_index());
+        assert!(
+            app.metadata.is_empty(),
+            "a background crawl keeps stale versions"
+        );
+    }
+
+    #[test]
+    fn a_failed_crawl_keeps_cached_preview_metadata() {
+        let mut app = app();
+        app.metadata
+            .insert(entry("prd/payments/stripe/api"), meta_at(1));
+        app.crawl = CrawlState::Running(Progress::default());
+        app.update(Action::Event(AppEvent::CrawlDone(Err(
+            VaultError::Unauthenticated,
+        ))));
+        assert_eq!(app.metadata.len(), 1);
+    }
+
+    #[test]
+    fn reading_a_newer_version_drops_the_stale_preview_metadata() {
+        let mut app = app();
+        let other = entry("prd/payments/stripe/api");
+        app.metadata.insert(other.clone(), meta_at(1));
+        let webhook = entry("prd/payments/stripe/webhook");
+        app.metadata.insert(webhook.clone(), meta_at(2)); // the secret reads as v3
+        type_str(&mut app, "webhook");
+        let generation = read_generation(&app.update(key(KeyCode::Enter)));
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: webhook.clone(),
+            result: Ok(secret(&[("A", "1")])),
+        }));
+        assert!(!app.metadata.contains_key(&webhook));
+        assert!(
+            app.metadata.contains_key(&other),
+            "other secrets are untouched"
+        );
+    }
+
+    #[test]
+    fn reading_the_same_version_keeps_the_preview_metadata() {
+        let mut app = app();
+        let webhook = entry("prd/payments/stripe/webhook");
+        app.metadata.insert(webhook.clone(), meta_at(3));
+        type_str(&mut app, "webhook");
+        let generation = read_generation(&app.update(key(KeyCode::Enter)));
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: webhook.clone(),
+            result: Ok(secret(&[("A", "1")])),
+        }));
+        assert!(app.metadata.contains_key(&webhook));
     }
 
     #[test]

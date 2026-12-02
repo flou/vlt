@@ -163,7 +163,9 @@ impl Action {
             Self::Refresh => "re-index (and re-read the token from disk)",
             Self::CopyPath => "copy the selected path",
             Self::Go => "go to a pasted path, `vault kv` command or web UI URL",
-            Self::CopyCommand => "copy the `vault kv get` (or `list`) command",
+            Self::CopyCommand => {
+                "copy the `vault kv get` (or `list`) command (on an open secret `Y` is `show_yaml`: use the palette)"
+            }
             Self::CopyUrl => "copy the Vault web UI URL",
             Self::OpenBrowser => "open in the Vault web UI",
             Self::Up => "move up",
