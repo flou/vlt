@@ -13,7 +13,7 @@ vlt is a fast, read-only TUI for HashiCorp Vault KV v2 (Rust 2024, ratatui + cro
 ## Layout
 
 - `src/cli.rs`: clap definitions. `src/main.rs`: runs the subcommands, terminal setup, event loop; executes `Effect`s.
-- `src/app.rs`: state machine. `update` is pure: no I/O, it returns `Effect`s (`Send(Command)`, `Copy`, …). Keep it that way; it is what makes the app testable without a terminal.
+- `src/app/`: state machine. `mod.rs` holds `App` and the key dispatch; `browse.rs`, `cursor.rs`, `detail.rs`, `index.rs` (crawl and index upkeep), `palette.rs` and `popups.rs` hold one concern each, with their tests; `test_support.rs` has the shared fixtures. `update` is pure: no I/O, it returns `Effect`s (`Send(Command)`, `Copy`, …). Keep it that way; it is what makes the app testable without a terminal.
 - `src/worker.rs`: owns the `VaultClient`, runs `Command`s off the UI task, replies with `AppEvent`s.
 - `src/vault/`: HTTP client and errors. `src/index/`: path index and the breadth-first crawler (mount roots plus ACL-derived starting points).
 - `src/keymap.rs`: `DEFAULT_BINDINGS` is the single source for dispatch, the help popup, the footer and `docs/keys.md`.

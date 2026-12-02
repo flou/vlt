@@ -18,7 +18,7 @@ This page explains how vlt's code is organised and why. Read it before your firs
 
 Three parts, each with one job:
 
-- **`App` (`src/app.rs`)** holds all UI state and decides what happens. `App::update(Action) -> Vec<Effect>` is pure: no I/O, no clock reads beyond `Instant` comparisons, no network. Keys, pastes, ticks and replies from the worker all arrive as an `Action`. Anything that touches the outside world leaves as an `Effect`.
+- **`App` (`src/app/`)** holds all UI state and decides what happens. `App::update(Action) -> Vec<Effect>` is pure: no I/O, no clock reads beyond `Instant` comparisons, no network. Keys, pastes, ticks and replies from the worker all arrive as an `Action`. Anything that touches the outside world leaves as an `Effect`.
 - **The worker (`src/worker.rs`)** owns the `VaultClient`. It receives `Command`s (`CheckToken`, `Crawl`, `ReadSecret`, `ReadMetadata`, `ReloadToken`) over a channel, runs each on its own tokio task, and replies with `AppEvent`s. It keeps those tasks in a `JoinSet`, so when its channel closes it aborts every one still running, in-flight requests included. Loading the token can run an external helper, so it runs on the blocking pool.
 - **`main.rs`** sets up the terminal, runs the event loop and executes effects in `Runtime::apply`: it forwards `Send` to the worker, writes the clipboard, saves the cache (off the UI task, one write at a time and in order, so a large index never stalls input), opens URLs and swaps the worker on a profile switch.
 
@@ -28,7 +28,7 @@ The event loop is a single `tokio::select!` over terminal input, worker events a
 
 Because `update` only returns effects, the whole UI can be tested without a terminal, a Vault or a clipboard. A test builds an `App`, feeds it keys and fake `AppEvent`s, and asserts on the state and the effects it returns:
 
-- `src/app.rs` unit tests check behaviour: "pressing `c` on a field returns a sensitive `Copy`", "a `NotFound` reply removes the entry and returns `SaveCache`".
+- The unit tests in `src/app/` check behaviour: "pressing `c` on a field returns a sensitive `Copy`", "a `NotFound` reply removes the entry and returns `SaveCache`".
 
 If you find yourself wanting to call the clipboard, the filesystem or the client from `update`, add an `Effect` variant instead and execute it in `Runtime::apply`.
 
@@ -42,7 +42,13 @@ Replies come back asynchronously, so a reply may arrive after you have moved on.
 |---|---|
 | `src/cli.rs` | Command-line options and subcommands (clap) |
 | `src/main.rs` | Runs the subcommands, terminal setup, event loop, effect execution |
-| `src/app.rs` | State machine: modes (search, browse, detail), focus, palette, log panel, preview timing |
+| `src/app/mod.rs` | State machine: `App`, modes (search, browse, detail), focus, key dispatch, preview timing |
+| `src/app/browse.rs` | The directory browser: `Browse` and how it walks the index |
+| `src/app/cursor.rs` | `Cursor`, scroll offsets and the shared scroll step for movement keys |
+| `src/app/detail.rs` | The open secret: `Detail`, its actions and the copies it makes |
+| `src/app/index.rs` | Crawl state and keeping the index, search hits and listings consistent |
+| `src/app/palette.rs` | The command palette: items, filter and the commands it runs |
+| `src/app/popups.rs` | The help popup and the log panel |
 | `src/worker.rs` | Owns the client; runs commands off the UI task |
 | `src/vault/client.rs` | HTTP client: `GET`/`LIST` only, error classification, request stats |
 | `src/vault/error.rs` | `VaultError` (thiserror): forbidden, not found, unauthenticated, unreachable, other |

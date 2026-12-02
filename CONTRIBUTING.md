@@ -60,7 +60,7 @@ Run it before you call a change done. Don't pipe it into `tail` or `grep`: you'd
 
 1. In `src/keymap.rs`, add the variant to `Action` and give it a `name()` (the config name, snake_case) and a `description()`.
 2. Add a `(Context, Action, &[keys])` row to `DEFAULT_BINDINGS`. A key bound twice in one context fails the keymap tests.
-3. Handle the action in `App` (`src/app.rs`), returning `Effect`s for any I/O. Add it to the palette in `open_palette` if it makes sense there.
+3. Handle the action in `App` (`src/app/mod.rs`, or `src/app/detail.rs` for the detail view), returning `Effect`s for any I/O. Add it to the palette in `open_palette` (`src/app/palette.rs`) if it makes sense there.
 4. Run `mise run docs` to regenerate `docs/keys.md`. Never edit that file by hand.
 5. If the key is user-visible, update the key table in `README.md`.
 
