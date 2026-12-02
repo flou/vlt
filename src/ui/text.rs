@@ -10,7 +10,7 @@ use unicode_width::UnicodeWidthChar;
 use super::{DIM, match_style};
 use crate::input::Input;
 
-/// `path` with the home directory written `~`.
+/// `$HOME/x` as `~/x`, so the path fits.
 pub fn tilde(path: &std::path::Path) -> String {
     std::env::var_os("HOME")
         .and_then(|home| path.strip_prefix(home).ok())
