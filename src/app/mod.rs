@@ -1170,6 +1170,21 @@ mod tests {
     }
 
     #[test]
+    fn on_an_open_secret_c_copies_the_command_and_y_shows_yaml() {
+        let mut app = app_with_open_secret();
+        assert!(matches!(
+            app.update(key(KeyCode::Char('C'))).as_slice(),
+            [Effect::Copy {
+                sensitive: false,
+                ..
+            }]
+        ));
+        assert!(app.detail.as_ref().unwrap().view.is_none());
+        assert!(app.update(key(KeyCode::Char('Y'))).is_empty());
+        assert_eq!(app.detail.as_ref().unwrap().view, Some(Format::Yaml));
+    }
+
+    #[test]
     fn copy_command_url_and_fields() {
         let mut app = app();
         type_str(&mut app, "webhook");
@@ -1183,7 +1198,7 @@ mod tests {
             other => panic!("unexpected {other:?}"),
         };
         assert_eq!(
-            copied(app.update(key(KeyCode::Char('Y')))),
+            copied(app.update(key(KeyCode::Char('C')))),
             (
                 "vault kv get -mount=secrets prd/payments/stripe/webhook".into(),
                 false

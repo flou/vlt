@@ -29,7 +29,7 @@ Type to search (fzf syntax: `'exact ^prefix suffix$ !not`), `⏎` to open a secr
 |---|---|
 | Results and browser | `jk` `gG` `^U^D` move · `⏎`/`l` open · `⌫`/`h` parent · `/` search · `⇥` browse · `v` preview · `esc` clear the query / leave the browser |
 | Secret | `r` reveal · `a` reveal all · `c` copy value · `J` show as JSON · `Y` show as YAML · `E` copy as `KEY=value` · `b` browse · `[` `]` older / newer version · `esc`/`q` back |
-| Anywhere | `:` go to a path · `y` copy path · `Y` copy `vault kv` command (on an open secret `Y` shows YAML: use the palette) · `U` copy web UI URL · `o` open in the browser · `^P` palette · `^R` re-index · `L` log and request counts · `?`/`F1` help · `q` quit |
+| Anywhere | `:` go to a path · `y` copy path · `C` copy `vault kv` command · `U` copy web UI URL · `o` open in the browser · `^P` palette · `^R` re-index · `L` log and request counts · `?`/`F1` help · `q` quit |
 
 Every key can be remapped; `?` shows the keys in effect.
 

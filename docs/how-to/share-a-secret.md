@@ -4,16 +4,16 @@ Often you don't want to paste a value. You want to tell a colleague where a secr
 
 ## Share where a secret is
 
-These keys work on a result, in the browser and on an open secret, with one exception: on an open secret `Y` shows YAML, so copy the command from the palette (`^P`, **Copy as vault command**). None of them reads a value.
+These keys work on a result, in the browser and on an open secret. None of them reads a value.
 
 | Key | Copies | Example |
 |---|---|---|
 | `y` | the path | `secrets/app/prd/db` |
-| `Y` | a `vault kv` command | `vault kv get -mount=secrets app/prd/db` |
+| `C` | a `vault kv` command | `vault kv get -mount=secrets app/prd/db` |
 | `U` | the Vault web UI URL | `https://vault.example/ui/vault/secrets/secrets/kv/app%2Fprd%2Fdb/details` |
 | `o` | (opens that URL in your browser) | |
 
-On a directory, `Y` copies `vault kv list …` and `U` the UI's list page. With a profile `namespace`, the command gets `-namespace=…` and the URL `?namespace=…`.
+On a directory, `C` copies `vault kv list …` and `U` the UI's list page. With a profile `namespace`, the command gets `-namespace=…` and the URL `?namespace=…`.
 
 Whoever receives any of these can paste it into vlt's `:` prompt (see [Open a path someone sent you](open-a-path.md)).
 
