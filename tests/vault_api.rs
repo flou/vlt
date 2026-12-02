@@ -718,3 +718,76 @@ async fn crawl_skips_keys_with_control_chars() {
         .collect();
     assert_eq!(urls.len(), 2, "{urls:?}");
 }
+
+/// A profile switch drops the old worker's sender. Its crawl must stop there, not
+/// keep listing the old server until it finishes.
+#[tokio::test]
+async fn dropping_the_worker_stops_its_crawl() {
+    use vlt::config::Profile;
+    use vlt::worker::{self, Command};
+
+    let server = MockServer::start().await;
+    let dirs: Vec<String> = (0..50).map(|i| format!("d{i}/")).collect();
+    let keys: Vec<&str> = dirs.iter().map(String::as_str).collect();
+    list(&server, "/v1/secrets/metadata", &keys).await;
+    Mock::given(method("LIST"))
+        .and(wiremock::matchers::path_regex(
+            r"^/v1/secrets/metadata/d\d+$",
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data": {"keys": ["s"]}}))
+                .set_delay(Duration::from_millis(100)),
+        )
+        .mount(&server)
+        .await;
+
+    let token_file = std::env::temp_dir().join(format!(
+        "vlt-test-worker-token-{}-{}",
+        std::process::id(),
+        server.address().port()
+    ));
+    std::fs::write(&token_file, "t0ken").unwrap();
+    let profile = Profile {
+        name: "old".into(),
+        addr: server.uri(),
+        namespace: None,
+        roots: Some(vec!["secrets".into()]),
+        token_file: Some(token_file.clone()),
+        color: None,
+        refresh_secs: None,
+        clipboard_clear_secs: None,
+        concurrency: None,
+        max_requests_per_sec: None,
+        web_ui: None,
+        scope: None,
+    };
+    let (events, _events_rx) = tokio::sync::mpsc::unbounded_channel();
+    let limits = Limits {
+        concurrency: 1,
+        per_sec: Some(10),
+    };
+    let commands = worker::spawn(profile, limits, Arc::default(), events);
+    commands.send(Command::Crawl).unwrap();
+
+    let received = || async { server.received_requests().await.unwrap().len() };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while received().await < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the crawl never started"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    drop(commands);
+    // Let a request already on the wire land before counting.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let after_drop = received().await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let later = received().await;
+    let _ = std::fs::remove_file(&token_file);
+    assert_eq!(
+        later, after_drop,
+        "the old worker kept crawling after its sender was dropped"
+    );
+}

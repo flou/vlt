@@ -37,7 +37,7 @@ A trailing `/` in an address does not matter when vlt compares them. So if your 
 
 ## Switch profiles while running
 
-Press `^P`, type part of the profile name and press `⏎` on **Switch profile: NAME**. vlt loads that profile's token and saved index and continues there.
+Press `^P`, type part of the profile name and press `⏎` on **Switch profile: NAME**. vlt loads that profile's token and saved index and continues there. A crawl or read still running against the previous server stops at once, so that server sees no further requests.
 
 ## Use a Vault Enterprise namespace
 

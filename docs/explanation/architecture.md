@@ -19,7 +19,7 @@ This page explains how vlt's code is organised and why. Read it before your firs
 Three parts, each with one job:
 
 - **`App` (`src/app.rs`)** holds all UI state and decides what happens. `App::update(Action) -> Vec<Effect>` is pure: no I/O, no clock reads beyond `Instant` comparisons, no network. Keys, pastes, ticks and replies from the worker all arrive as an `Action`. Anything that touches the outside world leaves as an `Effect`.
-- **The worker (`src/worker.rs`)** owns the `VaultClient`. It receives `Command`s (`CheckToken`, `Crawl`, `ReadSecret`, `ReadMetadata`, `ReloadToken`) over a channel, runs each on its own tokio task, and replies with `AppEvent`s. Loading the token can run an external helper, so it runs on the blocking pool.
+- **The worker (`src/worker.rs`)** owns the `VaultClient`. It receives `Command`s (`CheckToken`, `Crawl`, `ReadSecret`, `ReadMetadata`, `ReloadToken`) over a channel, runs each on its own tokio task, and replies with `AppEvent`s. It keeps those tasks in a `JoinSet`, so when its channel closes it aborts every one still running, in-flight requests included. Loading the token can run an external helper, so it runs on the blocking pool.
 - **`main.rs`** sets up the terminal, runs the event loop and executes effects in `Runtime::apply`: it forwards `Send` to the worker, writes the clipboard, saves the cache, opens URLs and swaps the worker on a profile switch.
 
 The event loop is a single `tokio::select!` over terminal input, worker events and a 100 ms tick. It waits for one action, calls `update`, applies the effects, and draws a frame (inside a synchronized update, so the terminal never shows half a frame) only when the screen may have changed. Keys, pastes, resizes and worker events always count as a change. A tick counts only when it changed something, which `update` reports through `App::take_redraw` (a flash expired, the preview fetch fired, a re-crawl started); otherwise the loop redraws once a second to keep labels such as the token TTL and "indexed 3m ago" current, so an idle vlt draws one frame a second instead of ten. After a worker event the loop also handles whatever else the worker has already queued, up to a bounded batch, before drawing, so a burst of replies costs one frame. The crawler itself reports progress at most every 100 ms, plus the final count when it ends, so a fast crawl neither floods the channel nor delays its own `CrawlDone`.
@@ -34,7 +34,7 @@ If you find yourself wanting to call the clipboard, the filesystem or the client
 
 ## Stale replies
 
-Replies come back asynchronously, so a reply may arrive after you have moved on. `ReadSecret` carries a `generation` number. The app ignores a reply whose generation isn't the current one, so a slow read never replaces the secret you opened after it. A profile switch replaces the worker and its channel, so replies for the old profile go nowhere.
+Replies come back asynchronously, so a reply may arrive after you have moved on. `ReadSecret` carries a `generation` number. The app ignores a reply whose generation isn't the current one, so a slow read never replaces the secret you opened after it. A profile switch replaces the worker and its channel. Dropping the old channel aborts the old worker's tasks, so its crawl stops listing the old server, a later crawl of that server never runs alongside it (each crawl paces itself, so two at once would exceed `max_requests_per_sec`), and no reply for the old profile arrives.
 
 ## Modules
 

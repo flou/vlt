@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+use tokio::task::JoinSet;
 
 use crate::config::{self, Profile};
 use crate::index::crawler::{self, Progress};
@@ -81,8 +82,12 @@ async fn detect_web_ui(client: &VaultClient) -> WebUi {
     }
 }
 
-/// Spawns the worker for `profile`, counting its requests into `stats`. Dropping the
-/// returned sender stops it.
+/// Spawns the worker for `profile`, counting its requests into `stats`.
+///
+/// Dropping the returned sender stops the worker and aborts every command still
+/// running: a crawl, its pending LISTs and any request in flight. A profile switch
+/// relies on this, so the old server sees no more requests and its crawl no longer
+/// counts against the rate limit of a later crawl.
 pub fn spawn(
     profile: Profile,
     limits: crawler::Limits,
@@ -115,7 +120,11 @@ pub fn spawn(
             }
         };
         let (mut client, mut missing) = connect().await;
+        // Every command runs in this set, so that ending the loop aborts them all:
+        // a detached task would outlive the worker and keep talking to its server.
+        let mut tasks = JoinSet::new();
         while let Some(cmd) = rx.recv().await {
+            while tasks.try_join_next().is_some() {}
             if let Command::ReloadToken = cmd {
                 tracing::info!("token reloaded");
                 (client, missing) = connect().await;
@@ -158,7 +167,7 @@ pub fn spawn(
                 let _ = events.send(failure(cmd, err));
                 continue;
             }
-            tokio::spawn(async move {
+            tasks.spawn(async move {
                 let event = match cmd {
                     Command::CheckToken => AppEvent::Token(client.lookup_self().await),
                     Command::DetectWebUi => AppEvent::WebUi(detect_web_ui(&client).await),
@@ -199,6 +208,7 @@ pub fn spawn(
                 let _ = events.send(event);
             });
         }
+        // The sender is gone: dropping `tasks` aborts whatever is still running.
     });
     tx
 }
