@@ -2,7 +2,10 @@ mod client;
 mod error;
 mod stats;
 
-pub use client::{Flavor, SecretData, SecretMeta, ServerInfo, TokenInfo, VaultClient, VersionMeta};
+pub use client::{
+    CLEARTEXT_WARNING, Flavor, SecretData, SecretMeta, ServerInfo, TokenInfo, VaultClient,
+    VersionMeta, is_cleartext_remote,
+};
 pub use error::VaultError;
 pub use stats::{Endpoint, RequestStats};
 

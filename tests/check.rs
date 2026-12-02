@@ -107,6 +107,30 @@ async fn missing_token_stops_before_any_request() {
 }
 
 #[tokio::test]
+async fn plain_http_to_a_remote_host_is_warned_about() {
+    let config = config::resolve(
+        FileConfig::default(),
+        None,
+        Some("http://vault.example:8200"),
+        None,
+    )
+    .unwrap();
+    let mut out = Vec::new();
+    check::run(&config, token(None), None, &mut out)
+        .await
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("warning  plain http: "), "{out}");
+}
+
+#[tokio::test]
+async fn loopback_http_is_not_warned_about() {
+    let server = MockServer::start().await;
+    let (_, out) = report(&server, token(None)).await;
+    assert!(!out.contains("warning"), "{out}");
+}
+
+#[tokio::test]
 async fn ambient_token_for_another_server_is_explained() {
     let server = MockServer::start().await;
     let found = FoundToken {

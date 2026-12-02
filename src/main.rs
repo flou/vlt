@@ -21,7 +21,7 @@ use vlt::clipboard::{Clipboard, ExitGuard};
 use vlt::config::{self, Config};
 use vlt::index::crawler;
 use vlt::logging::{self, LogHandle};
-use vlt::vault::{RequestStats, VaultClient};
+use vlt::vault::{CLEARTEXT_WARNING, RequestStats, VaultClient, is_cleartext_remote};
 use vlt::worker::{self, AppEvent, Command};
 use vlt::{cache, check, escape, share, ui};
 
@@ -237,6 +237,9 @@ impl Runtime<'_> {
             profile.name,
             profile.addr
         );
+        if is_cleartext_remote(&profile.addr) {
+            tracing::warn!("{} ({})", CLEARTEXT_WARNING, profile.addr);
+        }
         let commands = worker::spawn(
             profile.clone(),
             config.crawl_limits(),

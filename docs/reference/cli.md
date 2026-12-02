@@ -40,6 +40,7 @@ Prints one line per step and stops at the first that fails:
 1. `config`: the config file read, or `none`.
 2. `profile`: the starting profile, its address and namespace.
 3. `index`: the saved index the TUI would start from, read from disk only: how many secrets and how old, or why there is none (`none saved`, or `ignored` when it was saved for another address, by an older vlt, or can't be read), with the file's path. It never fails the check.
+   A `warning` line follows when the address is plain `http` to a host that is not loopback, since the token would travel unencrypted. It never fails the check.
 4. `token`: where the token came from (`token_file`, `VAULT_TOKEN`, the token helper or `~/.vault-token`; see [Token lookup](configuration.md#token-lookup)). Without a token it says why: when `VAULT_TOKEN` and `~/.vault-token` were skipped because `VAULT_ADDR` is unset or names another server, it says so and what to configure instead. The token itself is never printed.
 5. `account`: the token's display name and remaining TTL, from `lookup-self`.
 6. `server`: Vault or OpenBao and its version, from `seal-status`, and the web UI links vlt builds for it (`kv` or `legacy`). An unknown server does not fail the check.

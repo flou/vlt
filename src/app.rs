@@ -17,7 +17,10 @@ use crate::logging::LogBuffer;
 use crate::search::{Hit, Narrowing, Searcher};
 use crate::share::{self, Format, WebUi};
 use crate::target::{self, Target};
-use crate::vault::{RequestStats, SecretData, SecretMeta, TokenInfo, VaultError};
+use crate::vault::{
+    CLEARTEXT_WARNING, RequestStats, SecretData, SecretMeta, TokenInfo, VaultError,
+    is_cleartext_remote,
+};
 use crate::worker::{AppEvent, Command};
 
 const FLASH_FOR: Duration = Duration::from_secs(4);
@@ -347,6 +350,9 @@ impl App {
             should_quit: false,
             redraw: false,
         };
+        if is_cleartext_remote(&app.addr) {
+            app.flash(CLEARTEXT_WARNING, true);
+        }
         app.install_index(cached.unwrap_or_default());
         let mut effects = vec![
             Effect::Send(Command::CheckToken),
@@ -1556,6 +1562,31 @@ mod tests {
         );
         app.crawl = CrawlState::Idle;
         app
+    }
+
+    fn app_at(addr: &str) -> App {
+        App::new(
+            vec!["p".into()],
+            0,
+            addr.into(),
+            Duration::from_secs(1800),
+            Some(sample_index()),
+            false,
+        )
+        .0
+    }
+
+    #[test]
+    fn plain_http_to_a_remote_host_flashes_a_warning_at_start() {
+        let flash = app_at("http://vault.example").flash.expect("a flash");
+        assert!(flash.error);
+        assert!(flash.text.contains("plain http"), "{}", flash.text);
+    }
+
+    #[test]
+    fn https_and_loopback_http_start_without_a_flash() {
+        assert!(app_at("https://vault.example").flash.is_none());
+        assert!(app_at("http://127.0.0.1:8200").flash.is_none());
     }
 
     fn key(code: KeyCode) -> Action {

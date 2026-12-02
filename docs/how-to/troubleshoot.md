@@ -33,6 +33,9 @@ The address is wrong, the VPN is down or the certificate is not trusted. Check w
 **`vault redirected to https://…; vlt does not follow redirects …`**
 The address answered with a redirect, typically a standby node pointing at the active one, or a load balancer or proxy pointing elsewhere. vlt refuses to follow it so that your token is never sent to a server you didn't configure. Set the profile's `address` (or `VAULT_ADDR`) to the server named in the message, if you trust it.
 
+**`plain http: the token is sent unencrypted …`**
+The profile's `addr` (or `VAULT_ADDR`) starts with `http://` and names a host other than localhost, so the token crosses the network in cleartext. vlt still connects, as the `vault` CLI does. Switch the address to `https://` if the server offers it.
+
 ## The index
 
 **A secret you know exists is missing from search.**

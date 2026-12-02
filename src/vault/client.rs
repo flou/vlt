@@ -122,6 +122,32 @@ impl std::fmt::Display for ServerInfo {
     }
 }
 
+/// Shown at startup and by `vlt check` for an address that is plain `http` to a
+/// non-loopback host.
+pub const CLEARTEXT_WARNING: &str =
+    "plain http: the token is sent unencrypted over the network, use https";
+
+/// Whether `addr` is a plain `http` address to a host other than loopback
+/// (`localhost`, `127.0.0.0/8`, `::1`), so the token would cross the network
+/// in cleartext. The Vault CLI accepts such an address silently; vlt only
+/// warns. An address that does not parse is not flagged: the client rejects it.
+pub fn is_cleartext_remote(addr: &str) -> bool {
+    let Ok(url) = Url::parse(addr) else {
+        return false;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => !host.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
+    }
+}
+
 pub struct VaultClient {
     http: reqwest::Client,
     base: Url,
@@ -553,6 +579,39 @@ mod tests {
     fn secret_data_of_a_soft_deleted_version_is_not_found() {
         let data = serde_json::json!({"data": null, "metadata": {"version": 2}});
         assert!(matches!(secret_data(data), Err(VaultError::NotFound)));
+    }
+
+    #[test]
+    fn plain_http_to_a_remote_host_is_cleartext() {
+        for addr in [
+            "http://vault.example",
+            "http://vault.example:8200",
+            "http://10.0.0.5:8200",
+            "http://192.168.1.1",
+            "http://128.0.0.1",
+            "http://[2001:db8::1]:8200",
+            "http://localhost.example",
+        ] {
+            assert!(is_cleartext_remote(addr), "{addr}");
+        }
+    }
+
+    #[test]
+    fn loopback_https_and_invalid_addresses_are_not_flagged() {
+        for addr in [
+            "http://localhost:8200",
+            "http://LOCALHOST",
+            "http://localhost.:8200",
+            "http://127.0.0.1:8200",
+            "http://127.1.2.3",
+            "http://[::1]:8200",
+            "https://vault.example",
+            "https://10.0.0.5:8200",
+            "not an address",
+            "ftp://vault.example",
+        ] {
+            assert!(!is_cleartext_remote(addr), "{addr}");
+        }
     }
 
     /// A chunked body has no `Content-Length`, so only the running total can

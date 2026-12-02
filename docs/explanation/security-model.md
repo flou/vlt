@@ -61,6 +61,10 @@ vlt also never follows an HTTP redirect. The token travels in the `X-Vault-Token
 
 Search runs on the local index, and the preview reads metadata only. You can therefore look around freely without reading any secret data. See [Audit log footprint](audit-footprint.md).
 
+## Plain http addresses
+
+Like the `vault` CLI, vlt accepts a plain `http://` address, but then the token and every response cross the network unencrypted. When the host is not loopback (`localhost`, `127.0.0.0/8`, `::1`), vlt warns: a red message on the bottom line when the TUI starts (and when you switch to such a profile), a line in the log, and a `warning` line in `vlt check`. It still connects; use an `https` address unless the link is otherwise protected.
+
 ## TLS
 
 The HTTP stack is rustls only. openssl and native-tls are kept out of the dependency tree by a check in CI. Certificates are verified against the operating system's trust store. There is no option to skip verification.

@@ -14,7 +14,7 @@ use crate::escape;
 use crate::index::crawler;
 use crate::share::WebUi;
 use crate::ui::text;
-use crate::vault::{VaultClient, VaultError};
+use crate::vault::{CLEARTEXT_WARNING, VaultClient, VaultError, is_cleartext_remote};
 
 /// How the check ended; [`Verdict::exit_code`] is the process status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,6 +68,9 @@ pub async fn run(
         .unwrap_or_default();
     line!(out, "profile  {} at {}{ns}", profile.name, profile.addr);
     line!(out, "index    {}", saved_index(config, cache_dir));
+    if is_cleartext_remote(&profile.addr) {
+        line!(out, "warning  {CLEARTEXT_WARNING}");
+    }
 
     let Some(token) = found.token else {
         if let TokenSource::OtherServer { .. } = found.source {
