@@ -158,6 +158,12 @@ pub enum DetailState {
     Failed(VaultError),
 }
 
+/// A search selection remembered across an edit of `paths`.
+struct Kept {
+    idx: usize,
+    path: String,
+}
+
 #[derive(Debug)]
 pub struct Detail {
     pub entry: SecretEntry,
@@ -643,9 +649,9 @@ impl App {
                 }
                 detail.state = DetailState::Loaded(data);
                 if std::mem::take(&mut detail.unindexed)
-                    && Arc::make_mut(&mut self.index).insert(entry)
+                    && let Some(at) = Arc::make_mut(&mut self.index).insert(entry)
                 {
-                    self.reindex_paths();
+                    self.paths_inserted(at);
                     self.flash("This secret was not indexed yet: added", false);
                     return vec![Effect::SaveCache];
                 }
@@ -653,8 +659,8 @@ impl App {
             }
             Err(VaultError::NotFound) => {
                 detail.state = DetailState::Failed(VaultError::NotFound);
-                if Arc::make_mut(&mut self.index).remove(&entry) {
-                    self.reindex_paths();
+                if let Some(at) = Arc::make_mut(&mut self.index).remove(&entry) {
+                    self.paths_removed(at);
                     self.flash("Secret no longer exists; removed from the index", true);
                     return vec![Effect::SaveCache];
                 }
@@ -711,6 +717,80 @@ impl App {
         self.paths = self.index.full_paths();
         self.search_memo = Narrowing::default();
         self.run_search(keep_hit.as_deref());
+        self.refresh_browse(keep_node.as_ref());
+    }
+
+    /// The index gained the entry at `at`: add its path at the same position
+    /// instead of rebuilding every path, and keep the selection on its secret.
+    fn paths_inserted(&mut self, at: usize) {
+        let keep = self.selection_before_edit();
+        let path = self.index.entries[at].full_path();
+        self.paths.insert(at, path);
+        self.after_paths_edit(
+            keep,
+            |old| Some(old + usize::from(old >= at)),
+            |hits| {
+                hits.insert(at, Hit { idx: at, score: 0 });
+                for h in &mut hits[at + 1..] {
+                    h.idx += 1;
+                }
+            },
+        );
+    }
+
+    /// The index lost the entry that was at `at`: the mirror of `paths_inserted`.
+    fn paths_removed(&mut self, at: usize) {
+        let keep = self.selection_before_edit();
+        self.paths.remove(at);
+        self.after_paths_edit(
+            keep,
+            |old| (old != at).then(|| old - usize::from(old > at)),
+            |hits| {
+                hits.remove(at);
+                for h in &mut hits[at..] {
+                    h.idx -= 1;
+                }
+            },
+        );
+    }
+
+    /// The selected hit (its index into `paths` and its path) and the selected
+    /// browse node, read before `paths` changes.
+    fn selection_before_edit(&self) -> Option<Kept> {
+        let idx = self
+            .search_state
+            .selected()
+            .and_then(|i| self.hits.get(i))?
+            .idx;
+        Some(Kept {
+            idx,
+            path: self.paths[idx].clone(),
+        })
+    }
+
+    /// Bring hits and listings in line with an edited `paths`. With an empty
+    /// query the hits are every path in order, so they are patched by `patch`
+    /// and the selection follows its secret to `moved(old idx)`, or stays on its
+    /// row when that is `None` (the secret is gone); otherwise the
+    /// query is searched again, as a changed haystack can change any score.
+    fn after_paths_edit(
+        &mut self,
+        keep: Option<Kept>,
+        moved: impl Fn(usize) -> Option<usize>,
+        patch: impl FnOnce(&mut Vec<Hit>),
+    ) {
+        let keep_node = self.selected_node().cloned();
+        self.search_memo = Narrowing::default();
+        if self.query.value().trim().is_empty() {
+            let row = self.search_state.selected().unwrap_or(0);
+            patch(&mut self.hits);
+            let pos = keep.and_then(|k| moved(k.idx)).unwrap_or(row);
+            let len = self.hits.len();
+            self.search_state
+                .select((len > 0).then(|| pos.min(len - 1)));
+        } else {
+            self.run_search(keep.as_ref().map(|k| k.path.as_str()));
+        }
         self.refresh_browse(keep_node.as_ref());
     }
 
@@ -2573,6 +2653,64 @@ mod tests {
         }));
         assert_eq!(app.index.entries.len(), 2);
         assert_eq!(app.selected_hit_entry(), Some(&target));
+    }
+
+    fn assert_paths_in_sync(app: &App) {
+        assert_eq!(app.paths, app.index.full_paths());
+        let fresh = Searcher::default().search(app.query.value(), &app.paths);
+        assert_eq!(app.hits, fresh);
+    }
+
+    fn secret_event(app: &mut App, path: &str, result: Result<SecretData, VaultError>) {
+        let generation = read_generation(&app.go(&format!("secrets/{path}")));
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: entry(path),
+            result,
+        }));
+    }
+
+    #[test]
+    fn single_edits_keep_paths_and_hits_equal_to_a_rebuild() {
+        for query in ["", "stripe"] {
+            let mut app = app();
+            type_str(&mut app, query);
+            for path in ["aaa/new/api", "stg/payments/stripe/zzz", "zzz/last"] {
+                secret_event(&mut app, path, Ok(secret(&[("k", "v")])));
+                assert!(app.index.entries.contains(&entry(path)));
+                assert_paths_in_sync(&app);
+            }
+            for path in ["aaa/new/api", "zzz/last", "prd/payments/stripe/api"] {
+                secret_event(&mut app, path, Err(VaultError::NotFound));
+                assert!(!app.index.entries.contains(&entry(path)));
+                assert_paths_in_sync(&app);
+            }
+        }
+    }
+
+    #[test]
+    fn empty_query_selection_follows_its_secret_through_single_edits() {
+        let mut app = app();
+        app.update(key(KeyCode::Down));
+        app.update(key(KeyCode::Down));
+        let selected = app.current_entry().unwrap();
+        secret_event(&mut app, "aaa/new/api", Ok(secret(&[("k", "v")])));
+        assert_eq!(app.selected_hit_entry(), Some(&selected));
+        let first = app.index.entries[0].clone();
+        secret_event(&mut app, &first.path, Err(VaultError::NotFound));
+        assert_eq!(app.selected_hit_entry(), Some(&selected));
+    }
+
+    #[test]
+    fn empty_query_removing_the_selected_secret_stays_on_the_row() {
+        let mut app = app();
+        app.update(key(KeyCode::Down));
+        let row = app.search_state.selected();
+        let selected = app.selected_hit_entry().cloned().unwrap();
+        secret_event(&mut app, &selected.path, Err(VaultError::NotFound));
+        assert_eq!(app.search_state.selected(), row);
+        assert_ne!(app.selected_hit_entry(), Some(&selected));
+        assert_paths_in_sync(&app);
     }
 
     #[test]

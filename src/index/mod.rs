@@ -149,21 +149,23 @@ impl Index {
             .collect()
     }
 
-    /// Add a secret found outside the crawl; `false` if it was already there.
-    pub fn insert(&mut self, entry: SecretEntry) -> bool {
+    /// Add a secret found outside the crawl; its position, or `None` if it was
+    /// already there.
+    pub fn insert(&mut self, entry: SecretEntry) -> Option<usize> {
         match self.entries.binary_search(&entry) {
-            Ok(_) => false,
+            Ok(_) => None,
             Err(at) => {
                 self.entries.insert(at, entry);
-                true
+                Some(at)
             }
         }
     }
 
-    pub fn remove(&mut self, entry: &SecretEntry) -> bool {
-        let before = self.entries.len();
-        self.entries.retain(|e| e != entry);
-        before != self.entries.len()
+    /// Drop a secret; the position it had, or `None` if it was not there.
+    pub fn remove(&mut self, entry: &SecretEntry) -> Option<usize> {
+        let at = self.entries.binary_search(entry).ok()?;
+        self.entries.remove(at);
+        Some(at)
     }
 
     /// The entries of `mount` whose path starts with `prefix`. Entries are sorted
@@ -505,11 +507,24 @@ mod tests {
     }
 
     #[test]
+    fn insert_reports_the_position_it_took() {
+        let mut index = index();
+        assert_eq!(index.insert(entry("secrets", "a/b/zero")), Some(2));
+        assert_eq!(index.insert(entry("secrets", "a/b/zero")), None);
+        assert_eq!(index.insert(entry("kv", "first")), Some(0));
+        assert_eq!(
+            index.insert(entry("secrets", "zzz")),
+            Some(index.entries.len() - 1)
+        );
+        assert!(index.entries.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
     fn remove_drops_only_the_entry_and_keeps_order() {
         let mut index = index();
-        assert!(!index.remove(&entry("secrets", "missing")));
-        assert!(index.remove(&entry("secrets", "a/b/two")));
-        assert!(!index.remove(&entry("secrets", "a/b/two")));
+        assert_eq!(index.remove(&entry("secrets", "missing")), None);
+        assert_eq!(index.remove(&entry("secrets", "a/b/two")), Some(1));
+        assert_eq!(index.remove(&entry("secrets", "a/b/two")), None);
         let paths: Vec<_> = index.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["a/b/one", "a/top", "root-secret"]);
     }
