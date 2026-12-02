@@ -70,7 +70,9 @@ pub fn ui_url(addr: &str, target: &Target, namespace: Option<&str>, ui: WebUi) -
         (WebUi::Kv, Target::Dir { mount, dir }) if dir.is_empty() => {
             format!("{}/kv/list", encode(mount))
         }
-        (WebUi::Kv, Target::Dir { mount, dir }) => format!("{}/kv/list/{}", encode(mount), dir),
+        (WebUi::Kv, Target::Dir { mount, dir }) => {
+            format!("{}/kv/list/{}", encode(mount), encode_segments(dir))
+        }
         // The older UI takes the path with its slashes, one segment after another.
         (WebUi::Legacy, Target::Secret(e)) => {
             format!("{}/show/{}", encode(&e.mount), encode_segments(&e.path))
@@ -445,7 +447,23 @@ mod tests {
                 false
             }
         }
-        for target in [secret(), dir("app/"), dir("")] {
+        let odd = |path: &str| {
+            Target::Secret(SecretEntry {
+                mount: "secrets".into(),
+                path: path.into(),
+            })
+        };
+        let odd_dir = Target::Dir {
+            mount: "team/kv".into(),
+            dir: "team #1/50% off?/a b/".into(),
+        };
+        for (target, odd_chars) in [
+            (secret(), false),
+            (dir("app/"), false),
+            (dir(""), false),
+            (odd_dir, true),
+            (odd("team #1/a?b%c d"), true),
+        ] {
             for ui in [WebUi::Kv, WebUi::Legacy] {
                 let url = ui_url("https://v.example", &target, None, ui);
                 assert_eq!(
@@ -454,8 +472,10 @@ mod tests {
                     "{url}"
                 );
             }
-            let cmd = command(&target, None);
-            assert_eq!(crate::target::parse(&cmd, &NoIndex), Some(target));
+            if !odd_chars {
+                let cmd = command(&target, None);
+                assert_eq!(crate::target::parse(&cmd, &NoIndex), Some(target));
+            }
         }
     }
 
