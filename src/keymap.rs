@@ -669,6 +669,45 @@ mod tests {
         KeyEvent::new(code, mods)
     }
 
+    /// A key a screen binds that is also a global key is silently stolen from the
+    /// global action there (`Y` once was both "copy the command" and "show as YAML").
+    /// The overlaps below are deliberate; any other one fails, so a new default key
+    /// cannot shadow a global one by accident.
+    #[test]
+    fn no_screen_key_shadows_a_global_key_by_accident() {
+        const INTENDED: &[(Context, Action, Action)] = &[
+            // `q` quits from a list but goes back from a secret and closes a popup.
+            (Context::Detail, Action::Back, Action::Quit),
+            (Context::Picker, Action::Cancel, Action::Quit),
+            // `ctrl-p` is the palette, and moves up inside the palette itself.
+            (Context::Picker, Action::Up, Action::Palette),
+        ];
+        let mut shadows = Vec::new();
+        for (context, action, keys) in DEFAULT_BINDINGS {
+            if *context == Context::Global {
+                continue;
+            }
+            for key in keys.iter().map(|k| parse_key(k).unwrap()) {
+                for (g_context, g_action, g_keys) in DEFAULT_BINDINGS {
+                    let taken = *g_context == Context::Global
+                        && g_keys.iter().any(|g| parse_key(g).unwrap() == key);
+                    if taken && !INTENDED.contains(&(*context, *action, *g_action)) {
+                        shadows.push(format!(
+                            "{} in {:?} ({action:?}) shadows the global {g_action:?}",
+                            key.short(),
+                            context,
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            shadows.is_empty(),
+            "unintended shadowing:\n{}",
+            shadows.join("\n")
+        );
+    }
+
     #[test]
     fn listing_round_trips() {
         let user: UserKeys = BTreeMap::from([(
