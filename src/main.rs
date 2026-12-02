@@ -272,6 +272,7 @@ impl Runtime<'_> {
             cached,
             self.cache.offline,
         );
+        app.preview = self.config.preview();
         let crawling = effects
             .iter()
             .any(|e| matches!(e, Effect::Send(Command::Crawl)));

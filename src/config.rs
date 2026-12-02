@@ -5,6 +5,7 @@
 //! clipboard_clear_secs = 30    # 0 disables auto-clear
 //! concurrency = 6              # LISTs in flight during a crawl (1-32)
 //! max_requests_per_sec = 20    # crawl rate cap; 0 removes it
+//! preview = true               # start with the preview pane open (v toggles it)
 //! default_profile = "staging"
 //!
 //! [[profile]]
@@ -100,6 +101,7 @@ pub struct FileConfig {
     clipboard_clear_secs: Option<u64>,
     concurrency: Option<usize>,
     max_requests_per_sec: Option<u32>,
+    preview: Option<bool>,
     #[serde(default, rename = "profile")]
     profiles: Vec<Profile>,
     #[serde(default)]
@@ -118,9 +120,15 @@ pub struct Config {
     clipboard_clear_secs: Option<u64>,
     concurrency: Option<usize>,
     max_requests_per_sec: Option<u32>,
+    preview: Option<bool>,
 }
 
 impl Config {
+    /// Whether the results and the browser start with the preview pane open.
+    pub fn preview(&self) -> bool {
+        self.preview.unwrap_or(true)
+    }
+
     pub fn profile(&self) -> &Profile {
         &self.profiles[self.active]
     }
@@ -325,6 +333,7 @@ pub fn resolve(
         clipboard_clear_secs: file.clipboard_clear_secs,
         concurrency: file.concurrency,
         max_requests_per_sec: file.max_requests_per_sec,
+        preview: file.preview,
     })
 }
 
@@ -680,6 +689,14 @@ mod tests {
         assert!(c.confine(&["secrets/a/.\t./b".into()]).is_err());
         assert!(c.confine(&["secrets/a\nb/".into()]).is_err());
         assert!(c.confine(&["/".into()]).is_err());
+    }
+
+    #[test]
+    fn the_preview_starts_open_unless_the_config_says_otherwise() {
+        let on = resolve(file(TWO), None, None, None).unwrap();
+        assert!(on.preview());
+        let off = resolve(file(&format!("preview = false\n{TWO}")), None, None, None).unwrap();
+        assert!(!off.preview());
     }
 
     #[test]

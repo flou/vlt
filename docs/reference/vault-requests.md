@@ -22,7 +22,7 @@ vlt sends only `GET` and `LIST` requests, all under `/v1/`, with the headers `X-
 | Crawl | `mounts`, `resultant-acl`, then one `LIST` per directory reachable from the starting points, at most `concurrency` at a time and `max_requests_per_sec` (default 20) per second |
 | Background refresh | a crawl every `refresh_secs` (default 4 h) |
 | Searching, scrolling, browsing | none |
-| Preview (`v`) | one metadata `GET` per secret the cursor rests on; repeated visits use the copy already fetched until the next `^R` |
+| Preview (on at start, `v` toggles; `preview = false` starts it closed) | one metadata `GET` per secret the cursor rests on; repeated visits use the copy already fetched until the next `^R` |
 | Opening a secret | one data `GET` |
 | Copying a path, command or URL | none |
 | `vlt check` | `lookup-self`, `seal-status`, then `mounts` and `resultant-acl` unless the profile has `roots`; no `LIST` |

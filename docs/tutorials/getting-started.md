@@ -59,7 +59,7 @@ Press `esc` to go back to the results.
 
 The cursor is now on the results, so the list keys work: `j`/`k` move, `g`/`G` jump to the ends.
 
-- Press `v` to show the preview. Rest the cursor on a secret: after a moment its versions and update times appear. The preview reads metadata only, never values.
+- The preview opens beside the list (below it on a narrow terminal); `v` hides or shows it. Rest the cursor on a secret: after a moment its versions and update times appear. The preview reads metadata only, never values.
 - Press `⇥` to switch to the directory browser. `l` enters a directory and `h` goes back to its parent. Press `⇥` again to return to the search.
 - Press `/` to put the cursor back in the query.
 
