@@ -216,3 +216,59 @@ async fn reports_the_saved_index_without_changing_the_verdict() {
     );
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn control_characters_from_the_server_are_escaped() {
+    let server = MockServer::start().await;
+    get(
+        &server,
+        "/v1/auth/token/lookup-self",
+        200,
+        json!({"data": {"display_name": "me\u{1b}]52;c;Zm9v\u{7}", "ttl": 0}}),
+    )
+    .await;
+    get(
+        &server,
+        "/v1/sys/internal/ui/mounts",
+        200,
+        json!({"data": {"secret": {
+            "evil\u{1b}[2J/": {"type": "kv", "options": {"version": "2"}},
+        }}}),
+    )
+    .await;
+    get(
+        &server,
+        "/v1/sys/internal/ui/resultant-acl",
+        200,
+        json!({"data": {"root": true}}),
+    )
+    .await;
+    let (_, out) = report(&server, token(Some("s.good"))).await;
+    assert!(
+        out.contains("account  me\\u{1b}]52;c;Zm9v\\u{7}, never expires"),
+        "{out}"
+    );
+    assert!(
+        !out.chars().any(|c| c.is_control() && c != '\n'),
+        "raw control character in {out:?}"
+    );
+}
+
+#[tokio::test]
+async fn control_characters_in_error_messages_are_escaped() {
+    let server = MockServer::start().await;
+    get(
+        &server,
+        "/v1/auth/token/lookup-self",
+        500,
+        json!({"errors": ["\u{1b}[2Jboom"]}),
+    )
+    .await;
+    let (verdict, out) = report(&server, token(Some("s.good"))).await;
+    assert_eq!(verdict, Verdict::Failed, "{out}");
+    assert!(out.contains("\\u{1b}[2Jboom"), "{out}");
+    assert!(
+        !out.chars().any(|c| c.is_control() && c != '\n'),
+        "raw control character in {out:?}"
+    );
+}

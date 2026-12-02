@@ -47,6 +47,10 @@ Prints one line per step and stops at the first that fails:
 
 It sends no `LIST` and reads no secret: see [Vault requests](vault-requests.md#how-often).
 
+### Escaped output
+
+`ls`, `open`, `check` and fatal errors print plain text. Any control character in it, such as the escape byte, is written as an escape like `\u{1b}` instead of being sent to the terminal, so a crafted key name or server message can't set the clipboard, retitle the window or redraw the screen. Paths and messages without control characters print unchanged. A fatal error is now one `Error: cause: context` line.
+
 ## Exit status
 
 | Code | Meaning |

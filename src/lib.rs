@@ -8,6 +8,7 @@ pub mod clipboard;
 pub mod config;
 #[cfg(test)]
 mod docs;
+pub mod escape;
 pub mod index;
 pub mod input;
 pub mod keymap;

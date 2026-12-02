@@ -23,10 +23,21 @@ use vlt::index::crawler;
 use vlt::logging::{self, LogHandle};
 use vlt::vault::{RequestStats, VaultClient};
 use vlt::worker::{self, AppEvent, Command};
-use vlt::{cache, check, share, ui};
+use vlt::{cache, check, escape, share, ui};
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() -> std::process::ExitCode {
+    match cli_main().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            // Errors can carry server text, so they get the same escaping as the output.
+            eprintln!("Error: {}", escape::control_chars(&format!("{e:#}")));
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+async fn cli_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     // Commands that need no Vault address run before the config is resolved.
     match cli.action() {
@@ -56,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
         Ok(config) => config,
         // `check` gives a broken config the same status as a missing token.
         Err(e) if matches!(cli.action(), Cmd::Check) => {
-            eprintln!("Error: {e:#}");
+            eprintln!("Error: {}", escape::control_chars(&format!("{e:#}")));
             std::process::exit(check::Verdict::Unusable.exit_code());
         }
         Err(e) => return Err(e),
@@ -122,7 +133,7 @@ async fn open(config: &Config, input: &str) -> anyhow::Result<()> {
         .await
         .unwrap_or_default();
     let url = share::ui_url_for(input, profile, &index, ui).map_err(anyhow::Error::msg)?;
-    println!("{url}");
+    println!("{}", escape::control_chars(&url));
     open_url(&url).with_context(|| format!("opening {url}"))
 }
 
@@ -138,10 +149,10 @@ fn print_cached_index(config: &Config) -> anyhow::Result<()> {
             )
         })?;
     for entry in &index.entries {
-        println!("{}", entry.full_path());
+        println!("{}", escape::control_chars(&entry.full_path()));
     }
     for dir in &index.unlisted {
-        eprintln!("not listable: {}", dir.full_path());
+        eprintln!("not listable: {}", escape::control_chars(&dir.full_path()));
     }
     let age = index
         .indexed_at
@@ -173,10 +184,10 @@ async fn print_index(config: &Config) -> anyhow::Result<()> {
     );
     let index = crawler::crawl(Arc::clone(&client), plan, config.crawl_limits(), |_| {}).await?;
     for entry in &index.entries {
-        println!("{}", entry.full_path());
+        println!("{}", escape::control_chars(&entry.full_path()));
     }
     for dir in &index.unlisted {
-        eprintln!("not listable: {}", dir.full_path());
+        eprintln!("not listable: {}", escape::control_chars(&dir.full_path()));
     }
     eprintln!(
         "{} secrets, {} unlisted dirs, {} requests in {:.2?}",

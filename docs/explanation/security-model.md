@@ -10,6 +10,8 @@ This matters more than it looks. A TUI encourages fast keystrokes, and a misplac
 
 A request also goes only where it says. The URL library vlt uses drops tabs and newlines from a path segment and then reads what is left, `.\t.` becoming `..`, as a step up. So vlt refuses any path with a `.` or `..` segment or a control character before building a request, `--path` and the `:` prompt reject such paths, and the crawler skips listed keys like that. Otherwise a crafted key name or a pasted link with `%09` in it could read outside `--path`, or turn a metadata read into a data read.
 
+What vlt prints is held to the same standard. The TUI drops control characters when it draws, but `vlt ls`, `vlt open`, `vlt check` and error messages write plain text, and a key name holding an OSC 52 sequence (`ESC ] 52 ; c ; … BEL`) would set your clipboard when listed, while other sequences retitle the window or redraw the screen. So those commands write control characters escaped, as `\u{1b}`, and leave every other path as it is.
+
 ## Values stay in memory
 
 Secret values are held as `SecretString` (from the `secrecy` crate) from the moment they leave the HTTP response. That type zeroes its memory when dropped and prints as `[REDACTED]` if anyone formats it for debugging, so a value can't slip into a log line by accident. The code exposes the plain text only where it is needed: to draw a revealed field, or to put it on the clipboard.

@@ -10,6 +10,7 @@ use secrecy::SecretString;
 
 use crate::cache::{self, Saved};
 use crate::config::{Config, FoundToken, TokenSource};
+use crate::escape;
 use crate::index::crawler;
 use crate::share::WebUi;
 use crate::ui::text;
@@ -36,6 +37,16 @@ impl Verdict {
     }
 }
 
+/// Writes one report line, with control characters in it escaped. Much of a line
+/// comes from the server (display name, mount names, error messages), and plain
+/// output must not let it drive the terminal. Escaping the whole line, not each
+/// value, means a field added later can't be forgotten.
+macro_rules! line {
+    ($out:expr, $($arg:tt)*) => {
+        writeln!($out, "{}", escape::control_chars(&format!($($arg)*)))?
+    };
+}
+
 /// Runs the check of the active profile, writing a report line per step to `out`.
 /// The token itself is never written. `cache_dir` is where the saved index is
 /// looked for; what is found there never changes the verdict.
@@ -47,36 +58,38 @@ pub async fn run(
 ) -> std::io::Result<Verdict> {
     let profile = config.profile();
     match &config.file {
-        Some(path) => writeln!(out, "config   {}", path.display())?,
-        None => writeln!(out, "config   none")?,
+        Some(path) => line!(out, "config   {}", path.display()),
+        None => line!(out, "config   none"),
     }
     let ns = profile
         .namespace
         .as_deref()
         .map(|ns| format!(" (namespace {ns})"))
         .unwrap_or_default();
-    writeln!(out, "profile  {} at {}{ns}", profile.name, profile.addr)?;
-    writeln!(out, "index    {}", saved_index(config, cache_dir))?;
+    line!(out, "profile  {} at {}{ns}", profile.name, profile.addr);
+    line!(out, "index    {}", saved_index(config, cache_dir));
 
     let Some(token) = found.token else {
         if let TokenSource::OtherServer { .. } = found.source {
-            writeln!(out, "token    FAIL none: {}", found.why_none(profile))?;
-            writeln!(out, "\nSee docs/how-to/tokens.md.")?;
+            line!(out, "token    FAIL none: {}", found.why_none(profile));
+            writeln!(out)?;
+            line!(out, "See docs/how-to/tokens.md.");
         } else {
-            writeln!(out, "token    FAIL none from {}", found.source)?;
-            writeln!(
+            line!(out, "token    FAIL none from {}", found.source);
+            writeln!(out)?;
+            line!(
                 out,
-                "\nLog in with `vault login`, or see docs/how-to/tokens.md."
-            )?;
+                "Log in with `vault login`, or see docs/how-to/tokens.md."
+            );
         }
         return Ok(Verdict::Unusable);
     };
-    writeln!(out, "token    from {}", found.source)?;
+    line!(out, "token    from {}", found.source);
 
     let client = match client(config, token) {
         Ok(client) => client,
         Err(e) => {
-            writeln!(out, "account  FAIL {e}")?;
+            line!(out, "account  FAIL {e}");
             return Ok(Verdict::Failed);
         }
     };
@@ -86,10 +99,10 @@ pub async fn run(
                 Some(ttl) => format!("expires in {}", text::duration(ttl)),
                 None => "never expires".to_owned(),
             };
-            writeln!(out, "account  {}, {ttl}", info.display_name)?;
+            line!(out, "account  {}, {ttl}", info.display_name);
         }
         Err(e) => {
-            writeln!(out, "account  FAIL {e}")?;
+            line!(out, "account  FAIL {e}");
             return Ok(match e {
                 VaultError::Unauthenticated => Verdict::Unusable,
                 _ => Verdict::Failed,
@@ -101,40 +114,42 @@ pub async fn run(
     match client.server_info().await {
         Ok(server) => {
             let ui = profile.web_ui.unwrap_or_else(|| WebUi::for_server(&server));
-            writeln!(out, "server   {server}, {} web UI links", ui.name())?;
+            line!(out, "server   {server}, {} web UI links", ui.name());
         }
         Err(e) => {
             let ui = profile.web_ui.unwrap_or_default();
-            writeln!(out, "server   unknown ({e}), {} web UI links", ui.name())?;
+            line!(out, "server   unknown ({e}), {} web UI links", ui.name());
         }
     }
 
     if let Some(roots) = &profile.roots {
-        writeln!(out, "crawl    from roots: {}", roots.join(", "))?;
+        line!(out, "crawl    from roots: {}", roots.join(", "));
         return Ok(Verdict::Ok);
     }
     match crawler::discover(&client).await {
         Ok(plan) if plan.mounts.is_empty() => {
-            writeln!(out, "mounts   none: the token sees no KV v2 mount")?;
-            writeln!(
+            line!(out, "mounts   none: the token sees no KV v2 mount");
+            writeln!(out)?;
+            line!(
                 out,
-                "\nSet `roots` in the profile to the subtrees the token may list."
-            )?;
+                "Set `roots` in the profile to the subtrees the token may list."
+            );
             Ok(Verdict::Failed)
         }
         Ok(plan) => {
-            writeln!(out, "mounts   {}", plan.mounts.join(", "))?;
-            writeln!(out, "crawl    {} starting point(s)", plan.seeds.len())?;
+            line!(out, "mounts   {}", plan.mounts.join(", "));
+            line!(out, "crawl    {} starting point(s)", plan.seeds.len());
             Ok(Verdict::Ok)
         }
         Err(e) => {
-            writeln!(out, "mounts   FAIL {e}")?;
+            line!(out, "mounts   FAIL {e}");
             if e == VaultError::Forbidden {
-                writeln!(
+                writeln!(out)?;
+                line!(
                     out,
-                    "\nThe token may not list mounts. Set `roots` in the profile to the \
+                    "The token may not list mounts. Set `roots` in the profile to the \
                      subtrees it may list."
-                )?;
+                );
             }
             Ok(Verdict::Failed)
         }
