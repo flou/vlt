@@ -144,7 +144,9 @@ impl Config {
     }
 
     /// How hard a crawl may push on Vault: `concurrency`, and at most
-    /// `max_requests_per_sec` requests started per second (unset or 0: no cap).
+    /// `max_requests_per_sec` requests started per second (default 20; 0: no cap).
+    /// The default keeps a crawl of a large Vault from bursting at whatever
+    /// rate the server can answer.
     pub fn crawl_limits(&self) -> crawler::Limits {
         let per_sec = self
             .profile()
@@ -152,7 +154,7 @@ impl Config {
             .or(self.max_requests_per_sec);
         crawler::Limits {
             concurrency: self.concurrency(),
-            per_sec: per_sec.filter(|&n| n > 0),
+            per_sec: Some(per_sec.unwrap_or(20)).filter(|&n| n > 0),
         }
     }
 
@@ -623,7 +625,7 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_is_off_by_default_and_overridable() {
+    fn rate_limit_defaults_to_20_and_is_overridable() {
         let toml = r#"
             max_requests_per_sec = 50
             [[profile]]
@@ -647,7 +649,7 @@ mod tests {
         assert_eq!(c.crawl_limits().concurrency, 6);
 
         let c = resolve(file(""), None, Some("https://v"), None).unwrap();
-        assert_eq!(c.crawl_limits().per_sec, None);
+        assert_eq!(c.crawl_limits().per_sec, Some(20));
     }
 
     #[test]

@@ -28,9 +28,9 @@ crawling 2 seed(s) in 2 mount(s)…
 491 secrets, 0 unlisted dirs, 156 requests in 14.63ms
 ```
 
-(That is the throwaway Vault from `mise run fake-vault`: 491 secrets cost 156 `LIST`s.)
+(That is the throwaway Vault from `mise run fake-vault`: 491 secrets cost 156 `LIST`s. The time was taken with `max_requests_per_sec = 0`; at the default 20 a second, the same crawl takes about 8 seconds.)
 
-If crawls are too frequent for your Vault, raise `refresh_secs` or restrict the crawl with `roots`. If a crawl's burst is the problem rather than its size, cap it with `max_requests_per_sec`: the same requests, spread over a longer time.
+If crawls are too frequent for your Vault, raise `refresh_secs` or restrict the crawl with `roots`. A crawl starts at most `max_requests_per_sec` requests a second (default 20), so its load is spread over time rather than sent in one burst; lower it for a busy server, or set `0` to crawl as fast as `concurrency` allows.
 
 ## See it for yourself
 

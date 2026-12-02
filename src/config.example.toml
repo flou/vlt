@@ -11,7 +11,7 @@
 # concurrency = 6
 
 # Cap on LIST requests started per second during a crawl, to spread its load
-# on Vault over time; unset or 0 means no cap.
+# on Vault over time; 0 means no cap.
 # max_requests_per_sec = 20
 
 # Profile to start on when neither --profile nor --addr is given. Without it,
