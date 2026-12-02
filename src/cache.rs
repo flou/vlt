@@ -87,7 +87,13 @@ pub fn inspect(dir: &Path, profile: &str, addr: &str) -> Saved {
         return Saved::OtherAddr(header.addr);
     }
     match serde_json::from_slice::<CacheFile>(&bytes) {
-        Ok(file) => Saved::Found(file.index),
+        Ok(mut file) => {
+            // Lookups binary-search `entries`, so a hand-edited or damaged file must
+            // not be trusted to be ordered.
+            file.index.entries.sort_unstable();
+            file.index.entries.dedup();
+            Saved::Found(file.index)
+        }
         Err(e) => Saved::Unreadable(e.to_string()),
     }
 }
@@ -228,6 +234,30 @@ mod tests {
         fs::write(path(&dir, "p"), "not json").unwrap();
         assert!(matches!(inspect(&dir, "p", "a"), Saved::Unreadable(_)));
         assert_eq!(load(&dir, "p", "a"), None);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_hand_edited_cache_is_sorted_and_deduplicated_on_load() {
+        let dir = temp_dir("unsorted");
+        fs::create_dir_all(&dir).unwrap();
+        let e = |p: &str| serde_json::json!({"mount": "secrets", "path": p});
+        let file = serde_json::json!({
+            "version": FORMAT_VERSION,
+            "addr": "a",
+            "index": {
+                "mounts": ["secrets"],
+                "entries": [e("z"), e("a"), e("z"), e("m"), e("a")],
+                "unlisted": [],
+                "indexed_at": null,
+            },
+        });
+        fs::write(path(&dir, "p"), file.to_string()).unwrap();
+        let Saved::Found(index) = inspect(&dir, "p", "a") else {
+            panic!("cache not found");
+        };
+        let paths: Vec<_> = index.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths, ["a", "m", "z"]);
         let _ = fs::remove_dir_all(dir);
     }
 
