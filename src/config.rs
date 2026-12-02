@@ -13,8 +13,8 @@
 //! # token_file = "~/.vault-token-staging"
 //! # color = "red"                  # accent colour: a name or "#rrggbb"
 //! # web_ui = "legacy"              # web UI links; unset, asked of the server
-//! # refresh_secs = 600             # any of the three top-level settings
-//! #                                # above can be overridden per profile
+//! # refresh_secs = 600             # the top-level settings above can be
+//! #                                # overridden per profile
 //!
 //! [keys.list]                  # remap keys, see docs/keys.md
 //! down = ["j", "ctrl-e"]
@@ -58,6 +58,8 @@ pub struct Profile {
     pub clipboard_clear_secs: Option<u64>,
     #[serde(default)]
     pub concurrency: Option<usize>,
+    #[serde(default)]
+    pub max_requests_per_sec: Option<u32>,
     /// The web UI's URL shape; unset, vlt asks the server which one it has.
     #[serde(default)]
     pub web_ui: Option<WebUi>,
@@ -94,6 +96,7 @@ pub struct FileConfig {
     refresh_secs: Option<u64>,
     clipboard_clear_secs: Option<u64>,
     concurrency: Option<usize>,
+    max_requests_per_sec: Option<u32>,
     #[serde(default, rename = "profile")]
     profiles: Vec<Profile>,
     #[serde(default)]
@@ -111,6 +114,7 @@ pub struct Config {
     refresh_secs: Option<u64>,
     clipboard_clear_secs: Option<u64>,
     concurrency: Option<usize>,
+    max_requests_per_sec: Option<u32>,
 }
 
 impl Config {
@@ -137,6 +141,19 @@ impl Config {
     pub fn concurrency(&self) -> usize {
         let n = self.profile().concurrency.or(self.concurrency);
         n.unwrap_or(6).clamp(1, 32)
+    }
+
+    /// How hard a crawl may push on Vault: `concurrency`, and at most
+    /// `max_requests_per_sec` requests started per second (unset or 0: no cap).
+    pub fn crawl_limits(&self) -> crawler::Limits {
+        let per_sec = self
+            .profile()
+            .max_requests_per_sec
+            .or(self.max_requests_per_sec);
+        crawler::Limits {
+            concurrency: self.concurrency(),
+            per_sec: per_sec.filter(|&n| n > 0),
+        }
     }
 
     /// Confines the active profile to `paths` (`--path`, each `mount/dir`): only
@@ -246,6 +263,7 @@ fn adhoc(addr: &str) -> Profile {
         refresh_secs: None,
         clipboard_clear_secs: None,
         concurrency: None,
+        max_requests_per_sec: None,
         web_ui: None,
         scope: None,
     }
@@ -298,6 +316,7 @@ pub fn resolve(
         refresh_secs: file.refresh_secs,
         clipboard_clear_secs: file.clipboard_clear_secs,
         concurrency: file.concurrency,
+        max_requests_per_sec: file.max_requests_per_sec,
     })
 }
 
@@ -601,6 +620,34 @@ mod tests {
         assert_eq!(c.refresh(), Duration::from_secs(600));
         assert_eq!(c.clipboard_clear(), Duration::from_secs(20));
         assert_eq!(c.concurrency(), 6);
+    }
+
+    #[test]
+    fn rate_limit_is_off_by_default_and_overridable() {
+        let toml = r#"
+            max_requests_per_sec = 50
+            [[profile]]
+            name = "prod"
+            addr = "https://vault.prod.example"
+            max_requests_per_sec = 10
+            [[profile]]
+            name = "dev"
+            addr = "https://vault.dev.example"
+            max_requests_per_sec = 0
+            [[profile]]
+            name = "staging"
+            addr = "https://vault.staging.example"
+        "#;
+        let mut c = resolve(file(toml), Some("prod"), None, None).unwrap();
+        assert_eq!(c.crawl_limits().per_sec, Some(10));
+        c.active = 1;
+        assert_eq!(c.crawl_limits().per_sec, None, "0 turns the limit off");
+        c.active = 2;
+        assert_eq!(c.crawl_limits().per_sec, Some(50));
+        assert_eq!(c.crawl_limits().concurrency, 6);
+
+        let c = resolve(file(""), None, Some("https://v"), None).unwrap();
+        assert_eq!(c.crawl_limits().per_sec, None);
     }
 
     #[test]

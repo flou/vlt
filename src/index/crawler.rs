@@ -2,10 +2,11 @@
 
 use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use tokio::task::JoinSet;
+use tokio::time::{Interval, MissedTickBehavior};
 
 use super::{DirRef, Index, SecretEntry};
 use crate::vault::{VaultClient, VaultError};
@@ -14,6 +15,34 @@ use crate::vault::{VaultClient, VaultError};
 pub struct Progress {
     pub dirs: usize,
     pub secrets: usize,
+}
+
+/// How hard a crawl may push on Vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Requests in flight at once.
+    pub concurrency: usize,
+    /// Requests started per second; `None` for no limit.
+    pub per_sec: Option<u32>,
+}
+
+impl Limits {
+    /// No rate limit, only a bound on requests in flight.
+    pub fn concurrency(concurrency: usize) -> Self {
+        Self {
+            concurrency,
+            per_sec: None,
+        }
+    }
+
+    /// Spaces request starts `1/per_sec` apart. A late tick does not cause a
+    /// burst to catch up: the rate is a ceiling, not a target.
+    fn pacer(&self) -> Option<Interval> {
+        let per_sec = self.per_sec.filter(|&n| n > 0)?;
+        let mut pacer = tokio::time::interval(Duration::from_secs(1) / per_sec);
+        pacer.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Some(pacer)
+    }
 }
 
 /// Where to start crawling.
@@ -129,13 +158,13 @@ pub fn seeds_from_acl(acl: &Value, mounts: &[String]) -> Vec<DirRef> {
     seeds
 }
 
-/// Breadth-first crawl from `plan.seeds`, at most `concurrency` requests in
-/// flight, each directory listed once. Directories that cannot be listed are
-/// recorded in `Index::unlisted`; fatal errors (bad token, server down) abort.
+/// Breadth-first crawl from `plan.seeds`, within `limits`, each directory
+/// listed once. Directories that cannot be listed are recorded in
+/// `Index::unlisted`; fatal errors (bad token, server down) abort.
 pub async fn crawl(
     client: Arc<VaultClient>,
     plan: Plan,
-    concurrency: usize,
+    limits: Limits,
     mut on_progress: impl FnMut(Progress),
 ) -> Result<Index, VaultError> {
     let mut pending: VecDeque<DirRef> = plan.seeds.into_iter().collect();
@@ -144,14 +173,18 @@ pub async fn crawl(
     let mut unlisted = Vec::new();
     let mut tasks = JoinSet::new();
     let mut progress = Progress::default();
+    let mut pacer = limits.pacer();
 
     loop {
-        while tasks.len() < concurrency.max(1) {
+        while tasks.len() < limits.concurrency.max(1) {
             let Some(dir) = pending.pop_front() else {
                 break;
             };
             if !visited.insert(dir.clone()) {
                 continue;
+            }
+            if let Some(pacer) = &mut pacer {
+                pacer.tick().await;
             }
             let client = Arc::clone(&client);
             tasks.spawn(async move {

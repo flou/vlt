@@ -10,6 +10,10 @@
 # LIST requests in flight during a crawl (1 to 32).
 # concurrency = 6
 
+# Cap on LIST requests started per second during a crawl, to spread its load
+# on Vault over time; unset or 0 means no cap.
+# max_requests_per_sec = 20
+
 # Profile to start on when neither --profile nor --addr is given. Without it,
 # vlt picks the profile whose addr equals VAULT_ADDR, else the first one.
 # default_profile = "staging"
@@ -38,10 +42,11 @@ addr = "https://vault.staging.example"   # required: the server address
 # older Vault). Unset, vlt asks the server (GET sys/seal-status) and picks.
 # web_ui = "kv"
 
-# The three top-level settings can be overridden per profile.
+# The top-level settings above, except default_profile, can be overridden per profile.
 # refresh_secs = 600
 # clipboard_clear_secs = 10
 # concurrency = 4
+# max_requests_per_sec = 10
 
 # [[profile]]
 # name = "prod"

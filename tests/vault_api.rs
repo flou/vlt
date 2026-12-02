@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
-use vlt::index::crawler::{self, Plan};
+use vlt::index::crawler::{self, Limits, Plan};
 use vlt::index::{DirRef, SecretEntry};
 use vlt::vault::{Endpoint, Flavor, RequestStats, VaultClient, VaultError};
 use wiremock::matchers::{header, method, path};
@@ -98,9 +98,11 @@ async fn discover_and_crawl_whole_tree() {
     );
 
     let mut last = None;
-    let index = crawler::crawl(Arc::clone(&client), plan, 3, |p| last = Some(p))
-        .await
-        .unwrap();
+    let index = crawler::crawl(Arc::clone(&client), plan, Limits::concurrency(3), |p| {
+        last = Some(p)
+    })
+    .await
+    .unwrap();
     let paths: Vec<_> = index.entries.iter().map(SecretEntry::full_path).collect();
     assert_eq!(
         paths,
@@ -121,6 +123,37 @@ async fn discover_and_crawl_whole_tree() {
     assert_eq!(stats.sent(Endpoint::List), 6);
     assert_eq!(stats.failed(), 2, "the two 403 directories");
     assert_eq!(stats.in_flight(), 0);
+}
+
+#[tokio::test]
+async fn crawl_respects_the_rate_limit() {
+    let server = MockServer::start().await;
+    list(&server, "/v1/secrets/metadata", &["a/", "b/", "c/", "d/"]).await;
+    for dir in ["a", "b", "c", "d"] {
+        list(&server, &format!("/v1/secrets/metadata/{dir}"), &["s"]).await;
+    }
+    let plan = Plan {
+        mounts: vec!["secrets".into()],
+        seeds: vec![DirRef {
+            mount: "secrets".into(),
+            dir: "".into(),
+        }],
+    };
+    let limits = Limits {
+        concurrency: 32,
+        per_sec: Some(20),
+    };
+    let started = std::time::Instant::now();
+    let index = crawler::crawl(client(&server), plan, limits, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(index.entries.len(), 4);
+    // Five LISTs at 20 a second: four 50 ms gaps after the first.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(200),
+        "five requests took only {:?}",
+        started.elapsed()
+    );
 }
 
 /// A token reload builds a new client; shared counters keep the session's totals.
@@ -150,7 +183,7 @@ async fn crawl_aborts_on_bad_token() {
             dir: "".into(),
         }],
     };
-    let err = crawler::crawl(client(&server), plan, 2, |_| {})
+    let err = crawler::crawl(client(&server), plan, Limits::concurrency(2), |_| {})
         .await
         .unwrap_err();
     assert_eq!(err, VaultError::Unauthenticated);
@@ -254,7 +287,7 @@ async fn client_only_ever_sends_get_or_list() {
     let _ = c.list("secrets", "app/").await;
     let _ = c.read("secrets", "app/db").await;
     let plan = crawler::discover(&c).await.unwrap();
-    crawler::crawl(Arc::clone(&c), plan, 4, |_| {})
+    crawler::crawl(Arc::clone(&c), plan, Limits::concurrency(4), |_| {})
         .await
         .unwrap();
 

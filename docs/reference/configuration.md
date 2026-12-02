@@ -40,6 +40,7 @@ top = []
 | `refresh_secs` | integer | `14400` | Seconds between background re-crawls, counted from when the index was built. At start, vlt crawls only when the saved index is older than this; `^R` always crawls. Values under `30` are raised to `30`. |
 | `clipboard_clear_secs` | integer | `30` | Clear a copied value from the clipboard after this many seconds. `0` disables clearing. |
 | `concurrency` | integer | `6` | `LIST` requests in flight during a crawl. Clamped to `1`–`32`. |
+| `max_requests_per_sec` | integer | (none) | Most `LIST` requests a crawl starts per second, to spread its load on Vault over time. Unset or `0`: no cap, only `concurrency` bounds the crawl. |
 
 ## `[[profile]]`
 
@@ -57,8 +58,9 @@ One table per Vault server. Order matters only as the last fallback of [profile 
 | `refresh_secs` | integer | no | Overrides the top-level value for this profile. |
 | `clipboard_clear_secs` | integer | no | Overrides the top-level value for this profile. |
 | `concurrency` | integer | no | Overrides the top-level value for this profile. |
+| `max_requests_per_sec` | integer | no | Overrides the top-level value for this profile; `0` turns a top-level cap off. |
 
-A profile's own `refresh_secs`, `clipboard_clear_secs` or `concurrency` wins over the top-level value, which wins over the default.
+A profile's own `refresh_secs`, `clipboard_clear_secs`, `concurrency` or `max_requests_per_sec` wins over the top-level value, which wins over the default.
 
 ## `[keys.*]`
 

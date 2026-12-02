@@ -85,7 +85,7 @@ async fn detect_web_ui(client: &VaultClient) -> WebUi {
 /// returned sender stops it.
 pub fn spawn(
     profile: Profile,
-    concurrency: usize,
+    limits: crawler::Limits,
     stats: Arc<RequestStats>,
     events: UnboundedSender<AppEvent>,
 ) -> UnboundedSender<Command> {
@@ -153,7 +153,7 @@ pub fn spawn(
                         // Only the crawl sends LIST, and one crawl runs at a time, so the
                         // difference is this crawl's directories.
                         let listed = client.stats().sent(Endpoint::List);
-                        let result = crawl(&client, roots.as_deref(), concurrency, &events).await;
+                        let result = crawl(&client, roots.as_deref(), limits, &events).await;
                         let dirs = client.stats().sent(Endpoint::List) - listed;
                         let secs = started.elapsed().as_secs_f64();
                         match &result {
@@ -192,14 +192,14 @@ pub fn spawn(
 async fn crawl(
     client: &Arc<VaultClient>,
     roots: Option<&[String]>,
-    concurrency: usize,
+    limits: crawler::Limits,
     events: &UnboundedSender<AppEvent>,
 ) -> Result<Index, VaultError> {
     let plan = match roots {
         Some(roots) => crawler::plan_from_roots(roots),
         None => crawler::discover(client).await?,
     };
-    crawler::crawl(Arc::clone(client), plan, concurrency, |p| {
+    crawler::crawl(Arc::clone(client), plan, limits, |p| {
         let _ = events.send(AppEvent::CrawlProgress(p));
     })
     .await

@@ -24,7 +24,7 @@ A profile's `roots` setting replaces both with a fixed list. This is useful when
 From the starting points, vlt walks the tree breadth-first, with `LIST <mount>/metadata/<dir>` for each directory:
 
 - each directory is listed once, even when starting points overlap;
-- at most `concurrency` requests (default 6) are in flight, which keeps the crawl fast without flooding Vault;
+- at most `concurrency` requests (default 6) are in flight, which keeps the crawl fast without flooding Vault, and `max_requests_per_sec`, when set, caps how many start each second;
 - a directory that returns `permission denied` is kept as *unlisted* and shown as `⊘ no list permission`, so you can see the gap instead of wondering why something is missing;
 - a fatal error (invalid token, server unreachable) stops the crawl and the previous index stays in place.
 

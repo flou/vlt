@@ -52,7 +52,7 @@ vlt sends the namespace with every request, adds it to copied `vault kv` command
 
 ## Tune one server
 
-`refresh_secs`, `clipboard_clear_secs` and `concurrency` can be set at the top of the file for every server, and again inside a profile to override them for that server only:
+`refresh_secs`, `clipboard_clear_secs`, `concurrency` and `max_requests_per_sec` can be set at the top of the file for every server, and again inside a profile to override them for that server only:
 
 ```toml
 concurrency = 6
@@ -62,6 +62,11 @@ name = "playground"
 addr = "https://vault.playground.example"
 refresh_secs = 7200        # this Vault changes rarely
 concurrency = 12           # and can take more parallel LISTs
+
+[[profile]]
+name = "prod"
+addr = "https://vault.prod.example"
+max_requests_per_sec = 10  # keep crawls gentle on the production server
 ```
 
 See the [configuration reference](../reference/configuration.md) for defaults and limits.

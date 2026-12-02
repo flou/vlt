@@ -171,7 +171,7 @@ async fn print_index(config: &Config) -> anyhow::Result<()> {
         plan.seeds.len(),
         plan.mounts.len()
     );
-    let index = crawler::crawl(Arc::clone(&client), plan, config.concurrency(), |_| {}).await?;
+    let index = crawler::crawl(Arc::clone(&client), plan, config.crawl_limits(), |_| {}).await?;
     for entry in &index.entries {
         println!("{}", entry.full_path());
     }
@@ -219,7 +219,7 @@ impl Runtime<'_> {
         );
         let commands = worker::spawn(
             profile.clone(),
-            config.concurrency(),
+            config.crawl_limits(),
             Arc::clone(&stats),
             tx,
         );

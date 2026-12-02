@@ -30,7 +30,7 @@ crawling 2 seed(s) in 2 mount(s)…
 
 (That is the throwaway Vault from `mise run fake-vault`: 491 secrets cost 156 `LIST`s.)
 
-If crawls are too frequent for your Vault, raise `refresh_secs` or restrict the crawl with `roots`.
+If crawls are too frequent for your Vault, raise `refresh_secs` or restrict the crawl with `roots`. If a crawl's burst is the problem rather than its size, cap it with `max_requests_per_sec`: the same requests, spread over a longer time.
 
 ## See it for yourself
 
