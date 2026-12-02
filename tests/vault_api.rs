@@ -391,6 +391,24 @@ async fn discover_retries_a_transient_acl_failure() {
 }
 
 #[tokio::test]
+async fn read_an_older_version_of_a_secret() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/secrets/data/app/db"))
+        .and(wiremock::matchers::query_param("version", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+            "data": {"PASSWORD": "old"},
+            "metadata": {"version": 2, "created_time": "2026-11-01T08:00:00Z"}
+        }})))
+        .mount(&server)
+        .await;
+    let c = client(&server);
+    let secret = c.read_version("secrets", "app/db", Some(2)).await.unwrap();
+    assert_eq!(secret.version, Some(2));
+    assert_eq!(secret.fields[0].1.expose_secret(), "old");
+}
+
+#[tokio::test]
 async fn read_secret_and_error_classes() {
     let server = MockServer::start().await;
     Mock::given(method("GET"))
@@ -488,6 +506,7 @@ async fn client_only_ever_sends_get_or_list() {
     let _ = c.list("secrets", "app/").await;
     let _ = c.metadata("secrets", "app/db").await;
     let _ = c.read("secrets", "app/db").await;
+    let _ = c.read_version("secrets", "app/db", Some(2)).await;
     let plan = crawler::discover(&c).await.unwrap();
     crawler::crawl(Arc::clone(&c), plan, Limits::concurrency(4), |_| {})
         .await
@@ -511,6 +530,13 @@ async fn client_only_ever_sends_get_or_list() {
         );
     }
     assert!(requests.iter().any(|r| r.method.as_str() == "LIST"));
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.url.path().ends_with("/v1/secrets/data/app/db")
+                && r.url.query() == Some("version=2")),
+        "read_version must ask for the version"
+    );
     for req in requests {
         assert!(
             matches!(req.method.as_str(), "GET" | "LIST"),

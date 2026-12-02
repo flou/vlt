@@ -110,6 +110,8 @@ pub enum Action {
     ShowYaml,
     CopyEnv,
     BrowseHere,
+    PrevVersion,
+    NextVersion,
     // picker
     Select,
     Cancel,
@@ -148,6 +150,8 @@ impl Action {
             Self::ShowYaml => "show_yaml",
             Self::CopyEnv => "copy_env",
             Self::BrowseHere => "browse_here",
+            Self::PrevVersion => "prev_version",
+            Self::NextVersion => "next_version",
             Self::Select => "select",
             Self::Cancel => "cancel",
         }
@@ -189,6 +193,8 @@ impl Action {
             Self::ShowYaml => "show as YAML (again: back to the fields)",
             Self::CopyEnv => "copy every field as KEY=value lines",
             Self::BrowseHere => "browse the secret's directory",
+            Self::PrevVersion => "read the previous version",
+            Self::NextVersion => "read the next version",
             Self::Select => "run the command",
             Self::Cancel => "close",
         }
@@ -233,6 +239,8 @@ impl Action {
             Self::ShowYaml => "yaml",
             Self::CopyEnv => "env",
             Self::BrowseHere => "browse",
+            Self::PrevVersion => "older",
+            Self::NextVersion => "newer",
             Self::Select => "run",
             Self::Cancel => "close",
         }
@@ -280,6 +288,8 @@ pub const DEFAULT_BINDINGS: &[(Context, Action, &[&str])] = &[
     (Context::Detail, Action::ShowYaml, &["shift-Y"]),
     (Context::Detail, Action::CopyEnv, &["shift-E"]),
     (Context::Detail, Action::BrowseHere, &["b"]),
+    (Context::Detail, Action::PrevVersion, &["["]),
+    (Context::Detail, Action::NextVersion, &["]"]),
     (
         Context::Detail,
         Action::Back,

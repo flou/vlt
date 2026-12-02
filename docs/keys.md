@@ -84,6 +84,8 @@ A paste (bracketed paste) goes into the text field that has the focus. Anywhere 
 | `show_yaml` | `Y` | show as YAML (again: back to the fields) |
 | `copy_env` | `E` | copy every field as KEY=value lines |
 | `browse_here` | `b` | browse the secret's directory |
+| `prev_version` | `[` | read the previous version |
+| `next_version` | `]` | read the next version |
 | `back` | `esc` `q` `backspace` `h` `left` | back to the fields from JSON/YAML, else to the list |
 
 ## `[keys.picker]`

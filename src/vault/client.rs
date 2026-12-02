@@ -235,8 +235,22 @@ impl VaultClient {
         endpoint: Endpoint,
         path: &str,
     ) -> Result<Value, VaultError> {
+        self.request_query(verb, endpoint, path, None).await
+    }
+
+    /// As `request`, with one query parameter (a KV v2 `version`).
+    async fn request_query(
+        &self,
+        verb: Verb,
+        endpoint: Endpoint,
+        path: &str,
+        query: Option<(&str, &str)>,
+    ) -> Result<Value, VaultError> {
         // Refused before it counts as a request: nothing is sent.
-        let url = self.url(path).inspect_err(|e| tracing::debug!("{e}"))?;
+        let mut url = self.url(path).inspect_err(|e| tracing::debug!("{e}"))?;
+        if let Some((key, value)) = query {
+            url.query_pairs_mut().append_pair(key, value);
+        }
         let _in_flight = self.stats.start(endpoint);
         let started = Instant::now();
         let result = self.send(verb, url).await;
@@ -444,8 +458,25 @@ impl VaultClient {
 
     /// `GET {mount}/data/{path}`: the current version of a secret.
     pub async fn read(&self, mount: &str, path: &str) -> Result<SecretData, VaultError> {
+        self.read_version(mount, path, None).await
+    }
+
+    /// `GET {mount}/data/{path}?version={n}`: one version of a secret, or the current
+    /// one when `version` is `None`.
+    pub async fn read_version(
+        &self,
+        mount: &str,
+        path: &str,
+        version: Option<u64>,
+    ) -> Result<SecretData, VaultError> {
+        let version = version.map(|v| v.to_string());
         let mut body = self
-            .request(Verb::Get, Endpoint::Read, &format!("{mount}/data/{path}"))
+            .request_query(
+                Verb::Get,
+                Endpoint::Read,
+                &format!("{mount}/data/{path}"),
+                version.as_deref().map(|v| ("version", v)),
+            )
             .await?;
         secret_data(body["data"].take())
     }

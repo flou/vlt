@@ -24,6 +24,8 @@ pub enum Command {
     ReadSecret {
         generation: u64,
         entry: SecretEntry,
+        /// An older version to read; `None` is the current one.
+        version: Option<u64>,
     },
     /// Versions and custom metadata only, for the preview pane.
     ReadMetadata(SecretEntry),
@@ -193,8 +195,12 @@ pub fn spawn(
                         }
                         AppEvent::CrawlDone(result)
                     }
-                    Command::ReadSecret { generation, entry } => {
-                        let result = client.read(&entry.mount, &entry.path).await;
+                    Command::ReadSecret {
+                        generation,
+                        entry,
+                        version,
+                    } => {
+                        let result = client.read_version(&entry.mount, &entry.path, version).await;
                         AppEvent::Secret {
                             generation,
                             entry,
@@ -244,7 +250,9 @@ fn failure(cmd: Command, err: VaultError) -> AppEvent {
         Command::CheckToken | Command::ReloadToken => AppEvent::Token(Err(err)),
         Command::DetectWebUi => AppEvent::WebUi(WebUi::default()),
         Command::Crawl => AppEvent::CrawlDone(Err(err)),
-        Command::ReadSecret { generation, entry } => AppEvent::Secret {
+        Command::ReadSecret {
+            generation, entry, ..
+        } => AppEvent::Secret {
             generation,
             entry,
             result: Err(err),
@@ -344,6 +352,7 @@ mod tests {
             tx.send(Command::ReadSecret {
                 generation: 7,
                 entry: outside.clone(),
+                version: None,
             })
             .unwrap();
             match next(&mut rx).await {
@@ -427,6 +436,7 @@ mod tests {
             Command::ReadSecret {
                 generation: 3,
                 entry: e(),
+                version: None,
             },
             err.clone(),
         ) {
@@ -468,6 +478,7 @@ mod tests {
         tx.send(Command::ReadSecret {
             generation: 9,
             entry: entry("secrets", "a"),
+            version: None,
         })
         .unwrap();
         assert!(matches!(

@@ -33,6 +33,8 @@ pub struct Detail {
     pub view: Option<Format>,
     /// Lines the document is scrolled by.
     pub doc_scroll: usize,
+    /// The older version being read; `None` is the current one.
+    pub version: Option<u64>,
 }
 
 impl Detail {
@@ -79,11 +81,13 @@ impl App {
             unindexed: false,
             view: None,
             doc_scroll: 0,
+            version: None,
         });
         self.mode = Mode::Detail;
         vec![Effect::Send(Command::ReadSecret {
             generation: self.generation,
             entry,
+            version: None,
         })]
     }
 
@@ -106,7 +110,8 @@ impl App {
                 detail.table.select((!data.fields.is_empty()).then_some(0));
                 // The secret moved past the version the preview last saw: drop the
                 // stale metadata so the preview fetches it again.
-                if let (Some(Ok(meta)), Some(read)) = (self.metadata.get(&entry), data.version)
+                if let (Some(Ok(meta)), Some(read), None) =
+                    (self.metadata.get(&entry), data.version, detail.version)
                     && meta.current_version.is_some_and(|seen| seen < read)
                 {
                     self.metadata.remove(&entry);
@@ -123,7 +128,11 @@ impl App {
             }
             Err(VaultError::NotFound) => {
                 detail.state = DetailState::Failed(VaultError::NotFound);
-                if let Some(at) = Arc::make_mut(&mut self.index).remove(&entry) {
+                // An old version that is deleted or destroyed says nothing about
+                // whether the secret itself still exists.
+                if detail.version.is_none()
+                    && let Some(at) = Arc::make_mut(&mut self.index).remove(&entry)
+                {
                     self.paths_removed(at);
                     self.flash("Secret no longer exists; removed from the index", true);
                     return vec![Effect::SaveCache];
@@ -138,6 +147,61 @@ impl App {
                 Vec::new()
             }
         }
+    }
+
+    /// Read the version before (`older`) or after the one shown. The newest version
+    /// is read as "current", so `^R` and the preview stay in step with it.
+    fn step_version(&mut self, older: bool) -> Vec<Effect> {
+        let Some(detail) = self.detail.as_ref() else {
+            return Vec::new();
+        };
+        let loaded = match &detail.state {
+            DetailState::Loaded(data) => data.version,
+            _ => None,
+        };
+        let Some(shown) = detail.version.or(loaded) else {
+            return Vec::new();
+        };
+        let latest = match self.metadata.get(&detail.entry) {
+            Some(Ok(meta)) => meta.current_version,
+            _ => None,
+        }
+        .or(if detail.version.is_none() {
+            loaded
+        } else {
+            None
+        });
+        let target = if older {
+            if shown <= 1 {
+                self.flash("This is the oldest version", false);
+                return Vec::new();
+            }
+            shown - 1
+        } else {
+            match latest {
+                Some(latest) if shown < latest => shown + 1,
+                _ => {
+                    self.flash("This is the newest version", false);
+                    return Vec::new();
+                }
+            }
+        };
+        self.generation += 1;
+        let generation = self.generation;
+        let Some(detail) = self.detail.as_mut() else {
+            return Vec::new();
+        };
+        detail.generation = generation;
+        detail.state = DetailState::Loading;
+        detail.version = (Some(target) != latest).then_some(target);
+        detail.revealed.clear();
+        detail.doc_scroll = 0;
+        detail.table = Cursor::default();
+        vec![Effect::Send(Command::ReadSecret {
+            generation,
+            entry: detail.entry.clone(),
+            version: detail.version,
+        })]
     }
 
     fn copy_field(&mut self) -> Vec<Effect> {
@@ -259,6 +323,8 @@ impl App {
                 self.detail = None;
                 self.browse_to(&entry);
             }
+            KeyAction::PrevVersion => return self.step_version(true),
+            KeyAction::NextVersion => return self.step_version(false),
             KeyAction::Back => self.close_detail(),
             other => return self.on_global_action(other),
         }
@@ -423,5 +489,61 @@ mod tests {
             result: Ok(secret(&[("A", "1")])),
         }));
         assert!(app.metadata.contains_key(&webhook));
+    }
+
+    fn version_requested(effects: &[Effect]) -> Option<Option<u64>> {
+        match effects {
+            [Effect::Send(Command::ReadSecret { version, .. })] => Some(*version),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn brackets_step_through_older_versions_and_back() {
+        let mut app = app_with_open_secret(); // version 3
+        let entry = app.detail.as_ref().unwrap().entry.clone();
+        app.metadata.insert(entry, meta_at(3));
+        assert_eq!(
+            version_requested(&app.update(key(KeyCode::Char('[')))),
+            Some(Some(2))
+        );
+        assert_eq!(app.detail.as_ref().unwrap().version, Some(2));
+        let generation = app.detail.as_ref().unwrap().generation;
+        let mut old = secret(&[("A", "old")]);
+        old.version = Some(2);
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: app.detail.as_ref().unwrap().entry.clone(),
+            result: Ok(old),
+        }));
+        // Stepping forward onto the newest version reads it as the current one.
+        assert_eq!(
+            version_requested(&app.update(key(KeyCode::Char(']')))),
+            Some(None)
+        );
+        assert!(
+            app.update(key(KeyCode::Char(']'))).is_empty(),
+            "no newer one"
+        );
+    }
+
+    #[test]
+    fn a_deleted_old_version_does_not_remove_the_secret_from_the_index() {
+        let mut app = app_with_open_secret();
+        let entry = app.detail.as_ref().unwrap().entry.clone();
+        app.metadata.insert(entry.clone(), meta_at(3));
+        app.update(key(KeyCode::Char('[')));
+        let generation = app.detail.as_ref().unwrap().generation;
+        let paths = app.paths.len();
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry,
+            result: Err(VaultError::NotFound),
+        }));
+        assert_eq!(app.paths.len(), paths);
+        assert!(matches!(
+            app.detail.as_ref().unwrap().state,
+            DetailState::Failed(VaultError::NotFound)
+        ));
     }
 }

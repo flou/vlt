@@ -37,6 +37,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
         DetailState::Failed(e) => {
             let msg = match e {
                 VaultError::Forbidden => "You don't have read access to this secret.".to_owned(),
+                VaultError::NotFound if detail.version.is_some() => {
+                    "This version is deleted or destroyed. [ and ] step through the others."
+                        .to_owned()
+                }
                 VaultError::NotFound => {
                     "This secret no longer exists (or its latest version is deleted).".to_owned()
                 }
@@ -57,6 +61,12 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
     let mut info = vec![Span::styled(" KV v2", DIM)];
     if let Some(v) = data.version {
         info.push(Span::styled(format!(" · version {v}"), DIM));
+    }
+    if detail.version.is_some() {
+        info.push(Span::styled(
+            " (not the current one)",
+            Style::new().fg(Color::Yellow),
+        ));
     }
     if let Some(t) = &data.created_time {
         let t: String = t
