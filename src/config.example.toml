@@ -2,7 +2,7 @@
 # are an error. Reference: docs/reference/configuration.md.
 
 # Seconds between background re-crawls of the index (minimum 30).
-# refresh_secs = 1800
+# refresh_secs = 14400
 
 # Clear a copied value from the clipboard after this many seconds; 0 keeps it.
 # clipboard_clear_secs = 30

@@ -35,7 +35,7 @@ Progress shows in the bottom line. While it runs, you keep searching the previou
 The index is saved per profile in the cache directory and loaded at once at the next start, so vlt is usable before the network answers. Then:
 
 - every start crawls again in the background;
-- a crawl runs every `refresh_secs` (default 30 minutes) while vlt is open;
+- a crawl runs every `refresh_secs` (default 4 hours) while vlt is open;
 - with `--offline`, neither happens: vlt keeps the saved index however old it is, for when Vault is slow or out of reach, or a crawl would cost too much (see [Command line](../reference/cli.md));
 - `^R` re-reads the token and crawls now;
 - opening a secret that no longer exists removes it from the index, and opening one by path (`:`) that wasn't indexed adds it.

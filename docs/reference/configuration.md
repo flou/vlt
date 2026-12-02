@@ -9,7 +9,7 @@ The config file is optional. Without one, vlt uses `VAULT_ADDR` and the defaults
 ## Example
 
 ```toml
-refresh_secs = 1800
+refresh_secs = 14400
 clipboard_clear_secs = 30
 concurrency = 6
 default_profile = "staging"
@@ -37,7 +37,7 @@ top = []
 | Key | Type | Default | Description |
 |---|---|---|---|
 | `default_profile` | string | (none) | Profile to start on when no `--profile` or `--addr` is given. Must name a defined profile. |
-| `refresh_secs` | integer | `1800` | Seconds between background re-crawls. vlt also crawls once at every start and on `^R`. Values under `30` are raised to `30`. |
+| `refresh_secs` | integer | `14400` | Seconds between background re-crawls. vlt also crawls once at every start and on `^R`. Values under `30` are raised to `30`. |
 | `clipboard_clear_secs` | integer | `30` | Clear a copied value from the clipboard after this many seconds. `0` disables clearing. |
 | `concurrency` | integer | `6` | `LIST` requests in flight during a crawl. Clamped to `1`–`32`. |
 

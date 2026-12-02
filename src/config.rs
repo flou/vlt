@@ -1,7 +1,7 @@
 //! Profiles and settings: `~/.config/vlt/config.toml`, falling back to `VAULT_ADDR`.
 //!
 //! ```toml
-//! refresh_secs = 1800          # background re-index interval
+//! refresh_secs = 14400         # background re-index interval
 //! clipboard_clear_secs = 30    # 0 disables auto-clear
 //! default_profile = "staging"
 //!
@@ -121,7 +121,7 @@ impl Config {
     /// How old the index may get before a background re-crawl.
     pub fn refresh(&self) -> Duration {
         let secs = self.profile().refresh_secs.or(self.refresh_secs);
-        Duration::from_secs(secs.unwrap_or(1800).max(30))
+        Duration::from_secs(secs.unwrap_or(14400).max(30))
     }
 
     /// How long a copied secret stays on the clipboard; zero keeps it.
@@ -487,7 +487,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.profile().name, "vault.x.example");
-        assert_eq!(c.refresh(), Duration::from_secs(1800));
+        assert_eq!(c.refresh(), Duration::from_secs(14400));
         assert_eq!(c.concurrency(), 6);
     }
 

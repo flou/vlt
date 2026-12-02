@@ -30,7 +30,7 @@ The address is wrong, the VPN is down or the certificate is not trusted. Check w
 ## The index
 
 **A secret you know exists is missing from search.**
-- It may be new: press `^R` to re-index now. The index also refreshes every 30 minutes.
+- It may be new: press `^R` to re-index now. The index also refreshes every 4 hours (`refresh_secs`).
 - Its directory may be unlistable for your token: browse to the parent with `⇥` and look for `⊘ no list permission`. Open the secret with `:` and its path; vlt adds it to the index.
 - Your profile may set `roots` that don't cover it.
 

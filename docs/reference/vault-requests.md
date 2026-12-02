@@ -20,7 +20,7 @@ vlt sends only `GET` and `LIST` requests, all under `/v1/`, with the headers `X-
 |---|---|
 | Start, `^R`, profile switch | `lookup-self` (`^R` also reloads the token first), then a crawl (skipped at start and on a switch under `--offline` when there is a saved index); at start and on a switch, also `seal-status` |
 | Crawl | `mounts`, `resultant-acl`, then one `LIST` per directory reachable from the starting points, at most `concurrency` at a time |
-| Background refresh | a crawl every `refresh_secs` (default 30 min) |
+| Background refresh | a crawl every `refresh_secs` (default 4 h) |
 | Searching, scrolling, browsing | none |
 | Preview (`v`) | one metadata `GET` per secret the cursor rests on; repeated visits use the copy already fetched until the next `^R` |
 | Opening a secret | one data `GET` |
