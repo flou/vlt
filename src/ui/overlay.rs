@@ -44,12 +44,27 @@ pub fn palette(f: &mut Frame, area: Rect, app: &App) -> usize {
     let items: Vec<ListItem> = palette
         .filtered
         .iter()
-        .map(|&i| ListItem::new(palette.items[i].label.clone()))
+        .map(|&i| {
+            let item = &palette.items[i];
+            let key = item
+                .cmd
+                .binding(app.mode)
+                .and_then(|(context, action)| app.keymap.first_key(context, action))
+                .unwrap_or_default();
+            // The key sits at the right edge, after the two columns of the cursor.
+            let room = (list.width as usize).saturating_sub(2);
+            let pad = room.saturating_sub(item.label.chars().count() + key.chars().count());
+            ListItem::new(Line::from(vec![
+                Span::raw(item.label.clone()),
+                Span::raw(" ".repeat(pad)),
+                Span::styled(key, DIM),
+            ]))
+        })
         .collect();
     f.render_stateful_widget(
         List::new(items)
             .highlight_style(SELECTED)
-            .highlight_symbol("› "),
+            .highlight_symbol("▌ "),
         list,
         &mut ListState::default()
             .with_offset(

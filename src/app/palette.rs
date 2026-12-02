@@ -20,6 +20,33 @@ pub enum PaletteCmd {
     Quit,
 }
 
+impl PaletteCmd {
+    /// The key binding that does the same, for the palette to show beside the label.
+    /// `None` when no key does exactly this on the current screen.
+    pub fn binding(self, mode: Mode) -> Option<(Context, KeyAction)> {
+        Some(match self {
+            Self::Open => (Context::List, KeyAction::Open),
+            Self::BrowseHere if mode == Mode::Detail => (Context::Detail, KeyAction::BrowseHere),
+            Self::BrowseHere => return None,
+            Self::CopyPath => (Context::Global, KeyAction::CopyPath),
+            Self::Refresh => (Context::Global, KeyAction::Refresh),
+            Self::Go => (Context::Global, KeyAction::Go),
+            Self::Help => (Context::Global, KeyAction::Help),
+            Self::Quit => (Context::Global, KeyAction::Quit),
+            Self::SwitchProfile(_) => return None,
+            Self::Key(action) => {
+                let context = match action {
+                    KeyAction::ShowJson | KeyAction::ShowYaml | KeyAction::CopyEnv => {
+                        Context::Detail
+                    }
+                    _ => Context::Global,
+                };
+                (context, action)
+            }
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PaletteItem {
     pub label: String,

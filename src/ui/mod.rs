@@ -444,6 +444,30 @@ mod tests {
     }
 
     #[test]
+    fn the_palette_shows_each_commands_key_at_the_right_edge() {
+        use crate::app::{Palette, PaletteCmd, PaletteItem};
+        let mut app = app();
+        app.palette = Some(Palette {
+            items: vec![PaletteItem {
+                label: "Quit".into(),
+                cmd: PaletteCmd::Quit,
+            }],
+            filtered: vec![0],
+            ..Palette::default()
+        });
+        let buf = render(&app);
+        let line = (0..20)
+            .map(|y| row(&buf, y))
+            .find(|r| r.contains("Quit"))
+            .expect("the Quit row");
+        assert!(line.contains("Quit"), "{line}");
+        assert!(
+            line.trim_end_matches('│').trim_end().ends_with('q'),
+            "{line}"
+        );
+    }
+
+    #[test]
     fn browse_draws_the_right_window_deep_in_a_long_list() {
         let mut app = app();
         app.mode = Mode::Browse;
