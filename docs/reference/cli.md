@@ -27,6 +27,7 @@ The options apply to every command and can come before or after it (`vlt -p prod
 | `run` | Open the TUI (the default). |
 | `ls` | Crawl once, print every indexed path (`mount/path`) to stdout, report the request count and timing on stderr, and exit. Doesn't open the TUI or use the cached index. `--print-index` is an older spelling of it. |
 | `check` | Check the starting profile without opening the TUI: config, token, access to Vault. See [below](#vlt-check). |
+| `open <TARGET>` | Open the Vault web UI on a secret or directory, and print the URL. `TARGET` is anything the `:` prompt takes: `mount/path`, `mount/dir/`, an API path, a `vault kv` command or a web UI URL. The saved index of the starting profile tells a secret from a directory; without one, a trailing `/` means a directory. Honours `--path`. Sends nothing to Vault. |
 | `keys` | Print every action with its keys, per context, as `[keys.*]` tables to copy into the config, with your remapping applied. Needs no Vault address. |
 | `completions <SHELL>` | Print the completion script for `bash`, `elvish`, `fish`, `powershell` or `zsh`, e.g. `vlt completions zsh > ~/.zfunc/_vlt`. |
 | `init-config [--force]` | Write a commented example config to the `--config` path, else `$XDG_CONFIG_HOME/vlt/config.toml`, else `~/.config/vlt/config.toml`. An existing file is an error unless `--force`. Needs no Vault address. |
@@ -60,4 +61,5 @@ vlt --addr https://vault.example      # a server with or without a profile
 vlt --path secrets/apps/dev/          # search one subtree only
 vlt ls | grep payments                # use the index in scripts
 vlt -p prod check                     # why doesn't prod work?
+vlt open secrets/apps/dev/payments    # the web UI page of a secret
 ```

@@ -22,7 +22,7 @@ use vlt::index::crawler;
 use vlt::logging::{self, LogHandle};
 use vlt::vault::RequestStats;
 use vlt::worker::{self, AppEvent, Command};
-use vlt::{cache, check, ui};
+use vlt::{cache, check, share, ui};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -42,7 +42,7 @@ async fn main() -> anyhow::Result<()> {
             clap_complete::generate(*shell, &mut Cli::command(), "vlt", &mut std::io::stdout());
             return Ok(());
         }
-        Cmd::Run | Cmd::Ls | Cmd::Check => {}
+        Cmd::Run | Cmd::Ls | Cmd::Check | Cmd::Open { .. } => {}
     }
     let log = logging::init(cache::default_dir().as_deref());
     let loaded = Config::load(
@@ -62,6 +62,7 @@ async fn main() -> anyhow::Result<()> {
     };
     match cli.action() {
         Cmd::Ls => print_index(&config).await,
+        Cmd::Open { target } => open(&config, target),
         Cmd::Check => {
             let found = config::find_token(config.profile());
             let verdict = check::run(&config, found, &mut std::io::stdout()).await?;
@@ -80,6 +81,18 @@ async fn tui(config: Config, no_cache: bool, log: &LogHandle) -> anyhow::Result<
     let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
     ratatui::restore();
     result
+}
+
+/// `vlt open`: the saved index, when there is one, tells secrets from directories;
+/// nothing is sent to Vault.
+fn open(config: &Config, input: &str) -> anyhow::Result<()> {
+    let profile = config.profile();
+    let index = cache::default_dir()
+        .and_then(|dir| cache::load(&dir, &profile.cache_name(), &profile.addr))
+        .unwrap_or_default();
+    let url = share::ui_url_for(input, profile, &index).map_err(anyhow::Error::msg)?;
+    println!("{url}");
+    open_url(&url).with_context(|| format!("opening {url}"))
 }
 
 async fn print_index(config: &Config) -> anyhow::Result<()> {

@@ -28,3 +28,14 @@ A path that ends with `/`, or that the index knows as a directory, opens in the 
 vlt still reads the secret. If the read works, the secret is added to the index, so you can find it by search next time. If it fails, the error tells you why: `permission denied` or `not found`.
 
 Pasting a link from another Vault server does not switch servers. Switch the profile first with `^P`.
+
+## Open it in the web UI instead
+
+To hand the path to the browser without starting vlt, run `vlt open` with the same text, quoted for the shell:
+
+```sh
+vlt open 'vault kv get -mount=secrets app/prd/db'
+vlt -p prod open secrets/app/prd/
+```
+
+It prints the web UI URL and opens it. It sends nothing to Vault: the starting profile's saved index tells a secret from a directory, and without one a trailing `/` means a directory.

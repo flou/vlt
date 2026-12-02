@@ -3,7 +3,8 @@
 
 use secrecy::{ExposeSecret, SecretString};
 
-use crate::target::Target;
+use crate::config::Profile;
+use crate::target::{self, Known, Target};
 
 /// The `vault kv` command that shows `target`: `get` for a secret, `list` for a
 /// directory.
@@ -40,6 +41,29 @@ pub fn ui_url(addr: &str, target: &Target, namespace: Option<&str>) -> String {
         .map(|ns| format!("?namespace={}", encode(ns)))
         .unwrap_or_default();
     format!("{base}/ui/vault/secrets/{page}{query}")
+}
+
+/// The web UI page of whatever `input` names (a path, an API path, a `vault kv`
+/// command or a UI URL), for `vlt open`. `known` tells secrets from directories
+/// when the input does not; a `--path` scope refuses anything outside it, as the
+/// `:` prompt does.
+pub fn ui_url_for(input: &str, profile: &Profile, known: &impl Known) -> Result<String, String> {
+    let target = target::parse(input, known).ok_or_else(|| {
+        format!("`{input}` is not a Vault path, `vault kv` command or web UI URL")
+    })?;
+    if let Some(scope) = &profile.scope {
+        let (mount, path) = match &target {
+            Target::Secret(e) => (&e.mount, &e.path),
+            Target::Dir { mount, dir } => (mount, dir),
+        };
+        if !scope.contains(mount, path) {
+            return Err(format!(
+                "{mount}/{path} is outside --path {}",
+                scope.label()
+            ));
+        }
+    }
+    Ok(ui_url(&profile.addr, &target, profile.namespace.as_deref()))
 }
 
 /// What stands in for a value that is not revealed.
@@ -233,6 +257,38 @@ mod tests {
             ui_url("https://v.example", &dir("app/"), Some("team")),
             "https://v.example/ui/vault/secrets/secrets/kv/list/app/?namespace=team"
         );
+    }
+
+    #[test]
+    fn url_for_any_input() {
+        let mut config = crate::config::resolve(
+            crate::config::FileConfig::default(),
+            None,
+            Some("https://v.example"),
+            None,
+        )
+        .unwrap();
+        let index = crate::index::Index::default();
+        let url = |input: &str, profile: &Profile| ui_url_for(input, profile, &index);
+        let details = "https://v.example/ui/vault/secrets/secrets/kv/app%2Fprd%2Fdb/details";
+        assert_eq!(
+            url("secrets/app/prd/db", config.profile()).unwrap(),
+            details
+        );
+        assert_eq!(
+            url("vault kv get -mount=secrets app/prd/db", config.profile()).unwrap(),
+            details
+        );
+        assert_eq!(
+            url("secrets/app/", config.profile()).unwrap(),
+            "https://v.example/ui/vault/secrets/secrets/kv/list/app/"
+        );
+        assert!(url("", config.profile()).is_err());
+
+        config.confine(&["secrets/other/".into()]).unwrap();
+        let err = url("secrets/app/prd/db", config.profile()).unwrap_err();
+        assert!(err.contains("outside --path secrets/other/"), "{err}");
+        assert!(url("secrets/other/x", config.profile()).is_ok());
     }
 
     #[test]

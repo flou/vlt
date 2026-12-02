@@ -40,6 +40,12 @@ pub enum Command {
     Ls,
     /// Check the profile's config, token and access to Vault, without the TUI.
     Check,
+    /// Open a path, API path, `vault kv` command or web UI URL in the web UI.
+    /// Sends no request to Vault.
+    Open {
+        /// What to open, e.g. `secret/app/db` or `secret/app/` for a directory.
+        target: String,
+    },
     /// Print every action and its keys, remapping applied, as `[keys.*]` config.
     Keys,
     /// Print shell completions.
@@ -101,6 +107,12 @@ mod tests {
     fn check_parses() {
         let cli = Cli::parse_from(["vlt", "check", "-p", "dev"]);
         assert!(matches!(cli.action(), Command::Check));
+    }
+
+    #[test]
+    fn open_parses() {
+        let cli = Cli::parse_from(["vlt", "open", "secret/app/db", "-p", "dev"]);
+        assert!(matches!(cli.action(), Command::Open { target } if target == "secret/app/db"));
     }
 
     #[test]
