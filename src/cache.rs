@@ -98,28 +98,78 @@ pub fn load(dir: &Path, profile: &str, addr: &str) -> Option<Index> {
     }
 }
 
+/// Creates `dir` (and parents) readable only by the current user, and tightens an
+/// existing one that is ours and looser. The cache holds secret paths and the log can
+/// too, so neither may be listable by other users. A directory owned by someone else
+/// or with the sticky bit (a shared `/tmp`) is left alone: it is not ours to change.
+pub(crate) fn ensure_private_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
+        let meta = fs::metadata(dir)?;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let ours = meta.uid() == unsafe { libc::geteuid() };
+        let mode = meta.permissions().mode();
+        if ours && mode & 0o1000 == 0 && mode & 0o077 != 0 {
+            fs::set_permissions(dir, fs::Permissions::from_mode(mode & 0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        fs::create_dir_all(dir)
+    }
+}
+
+/// A temp file name no other writer, nor a leftover, can share.
+fn unique_tmp(target: &Path) -> PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    let random = std::collections::hash_map::RandomState::new()
+        .build_hasher()
+        .finish();
+    target.with_extension(format!("json.{}.{random:016x}.tmp", std::process::id()))
+}
+
 /// Atomically writes the index cache with `0600` permissions.
 pub fn save(dir: &Path, profile: &str, addr: &str, index: &Index) -> io::Result<()> {
-    fs::create_dir_all(dir)?;
+    ensure_private_dir(dir)?;
     let target = path(dir, profile);
-    let tmp = target.with_extension("json.tmp");
     let json = serde_json::to_vec(&CacheFile {
         version: FORMAT_VERSION,
         addr: addr.to_owned(),
         index: index.clone(),
     })?;
 
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    // `create_new` so the file is always ours and gets the `0600` mode: a leftover or
+    // racing temp file with looser permissions would keep them through the rename.
+    let mut attempts = 0;
+    let (tmp, mut file) = loop {
+        let tmp = unique_tmp(&target);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&tmp) {
+            Ok(file) => break (tmp, file),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 5 => attempts += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let written = file
+        .write_all(&json)
+        .and_then(|()| file.sync_all())
+        .and_then(|()| fs::rename(&tmp, &target));
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let mut file = options.open(&tmp)?;
-    file.write_all(&json)?;
-    file.sync_all()?;
-    fs::rename(tmp, target)
+    written
 }
 
 #[cfg(test)]
@@ -186,6 +236,69 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600);
         assert!(path(&dir, "p/../x").starts_with(&dir));
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    fn set_mode(p: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(p, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_creates_a_private_dir() {
+        let dir = temp_dir("newdir").join("nested");
+        save(&dir, "p", "a", &sample()).unwrap();
+        assert_eq!(mode_of(&dir), 0o700);
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_tightens_a_loose_existing_dir() {
+        let dir = temp_dir("loosedir");
+        fs::create_dir_all(&dir).unwrap();
+        set_mode(&dir, 0o755);
+        save(&dir, "p", "a", &sample()).unwrap();
+        assert_eq!(mode_of(&dir), 0o700);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_sticky_shared_dir_is_left_alone() {
+        let dir = temp_dir("sticky");
+        fs::create_dir_all(&dir).unwrap();
+        set_mode(&dir, 0o1777);
+        ensure_private_dir(&dir).unwrap();
+        assert_eq!(mode_of(&dir), 0o1777);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_loose_tmp_file_cannot_loosen_the_cache() {
+        let dir = temp_dir("staletmp");
+        fs::create_dir_all(&dir).unwrap();
+        let stale = path(&dir, "p").with_extension("json.tmp");
+        fs::write(&stale, "old").unwrap();
+        set_mode(&stale, 0o644);
+        save(&dir, "p", "a", &sample()).unwrap();
+        assert_eq!(mode_of(&path(&dir, "p")), 0o600);
+        // Only our own temp file is cleaned up; the unrelated stale one stays.
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.extension().is_some_and(|e| e == "tmp") && *p != stale)
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         let _ = fs::remove_dir_all(dir);
     }
 }

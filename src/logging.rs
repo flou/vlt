@@ -102,6 +102,34 @@ pub struct LogHandle {
     pub buffer: LogBuffer,
 }
 
+/// Creates `dir/vlt.log` readable only by the current user (the directory too) and
+/// tightens an existing looser one: at debug level the log lists every requested
+/// secret path. Doubles as the probe that a read-only directory reports no log file
+/// instead of a wrong path.
+fn open_log_file(dir: &Path) -> Option<PathBuf> {
+    crate::cache::ensure_private_dir(dir).ok()?;
+    let path = dir.join("vlt.log");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(&path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = file.metadata().ok()?.permissions().mode();
+        if mode & 0o077 != 0 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .ok()?;
+        }
+    }
+    drop(file);
+    Some(path)
+}
+
 /// Installs the subscriber: `dir/vlt.log` at `$RUST_LOG` (default info), and the ring
 /// at debug, so the panel shows every request.
 pub fn init(dir: Option<&Path>) -> LogHandle {
@@ -110,17 +138,7 @@ pub fn init(dir: Option<&Path>) -> LogHandle {
         buffer: buffer.clone(),
         started: Instant::now(),
     };
-    let file = dir.and_then(|dir| {
-        std::fs::create_dir_all(dir).ok()?;
-        let path = dir.join("vlt.log");
-        // Probe so a read-only directory reports no log file instead of a wrong path.
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .ok()?;
-        Some((dir.to_path_buf(), path))
-    });
+    let file = dir.and_then(|dir| Some((dir.to_path_buf(), open_log_file(dir)?)));
     let (file_layer, appender, path) = match file {
         Some((dir, path)) => {
             let (writer, guard) =
@@ -171,6 +189,46 @@ mod tests {
             lines[1]
         );
         assert!(lines[0].trim_start().starts_with("0.0"), "{:?}", lines[0]);
+    }
+
+    #[cfg(unix)]
+    fn mode_of(p: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[cfg(unix)]
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vlt-log-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn log_file_and_dir_are_private() {
+        let dir = scratch("fresh");
+        let path = open_log_file(&dir).unwrap();
+        assert_eq!(mode_of(&dir), 0o700);
+        assert_eq!(mode_of(&path), 0o600);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_loose_existing_log_file_and_dir_are_tightened() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("loose");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let log = dir.join("vlt.log");
+        std::fs::write(&log, "old\n").unwrap();
+        std::fs::set_permissions(&log, std::fs::Permissions::from_mode(0o644)).unwrap();
+        open_log_file(&dir).unwrap();
+        assert_eq!(mode_of(&dir), 0o700);
+        assert_eq!(mode_of(&log), 0o600);
+        assert_eq!(std::fs::read_to_string(&log).unwrap(), "old\n");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

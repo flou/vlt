@@ -3300,6 +3300,7 @@ dependencies = [
  "crossterm",
  "directories",
  "futures",
+ "libc",
  "nucleo-matcher",
  "ratatui",
  "reqwest",

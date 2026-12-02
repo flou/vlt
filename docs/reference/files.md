@@ -19,12 +19,14 @@ vlt only reads it, except `vlt init-config`, which writes the commented example 
 | macOS | `~/Library/Caches/vlt/` |
 | Linux | `$XDG_CACHE_HOME/vlt/`, else `~/.cache/vlt/` |
 
+vlt creates the directory with `0700`, and tightens an existing one to `0700` when you own it and it is more open. A shared directory with the sticky bit (such as `/tmp`) or one owned by someone else is left as it is. Not applied on non-Unix platforms.
+
 ### `index-<profile>.json`
 
 The path index of one profile. Characters other than letters, digits, `-` and `_` in the profile name become `_`. A session started with `--path` keeps its own file, named after the profile and the paths (`index-staging_secrets_apps_dev_.json`), so its narrow index never replaces the profile's full one.
 
 - **Contents:** a format version, the server address, the KV v2 mounts, every indexed `mount/path`, the directories that could not be listed, and when the index was built. No values, no metadata, no token.
-- **Permissions:** `0600`, written atomically (temporary file, then rename).
+- **Permissions:** `0600`, written atomically: a uniquely named temporary file (`index-<profile>.json.<pid>.<random>.tmp`) is created exclusively with `0600`, then renamed over the cache file. A leftover temporary file therefore cannot make the cache looser.
 - **Written:** after each crawl, and when opening a secret adds it to or removes it from the index.
 - **Read:** at startup and on a profile switch, unless `--no-cache` is given, and by `vlt ls --offline` and `vlt open`. It is ignored when its address differs from the profile's current `addr` or its format version is older. It is then replaced after the next crawl.
 
@@ -32,7 +34,7 @@ Deleting it is safe: vlt crawls again.
 
 ### `vlt.log`
 
-Application log, appended across runs: startup, profile, index cache, crawl and token events. Level set by `RUST_LOG` (default `vlt=info`). The one-line-per-request entries (method, path, outcome, time) are at debug level: the log panel (`L`) always shows them, `vlt.log` only with `RUST_LOG=vlt=debug`. Never a value, a token or a response body.
+Application log, appended across runs: startup, profile, index cache, crawl and token events. Level set by `RUST_LOG` (default `vlt=info`). The one-line-per-request entries (method, path, outcome, time) are at debug level: the log panel (`L`) always shows them, `vlt.log` only with `RUST_LOG=vlt=debug`. Never a value, a token or a response body, but at debug level it does list the secret paths that were requested, so it is `0600` like the index; an existing looser log file is tightened at startup.
 
 ## Other files vlt reads
 
