@@ -4,14 +4,7 @@ A fast, **read-only** terminal UI for HashiCorp Vault KV v2, built for deep path
 
 `vlt` lists secret *paths* once and keeps them in a local index. Fuzzy search runs locally, so typing sends no requests to Vault. A secret's values are fetched only when you open it, are masked until you reveal them, and are never written to disk. `vlt` only sends `GET` and `LIST` requests and never writes to Vault.
 
-```
- vlt  staging  https://vault.staging.example                ● oidc-alice · 7h58m
- › prod ordsvc github                                                      1/481
-────────────────────────────────────────────────────────────────────────────────
-▌ secrets/apps/prod/order-service/GITHUB_TOKEN
-
- 481 secrets · indexed 2m ago                     ⏎ open · esc results · F1 help
-```
+![vlt searching secret paths](docs/assets/vlt.png)
 
 ## Install
 
