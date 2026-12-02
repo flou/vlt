@@ -1,0 +1,291 @@
+//! In-memory index of secret *paths* (never values).
+
+pub mod crawler;
+
+use std::collections::BTreeSet;
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize};
+
+/// A secret location: `mount` (e.g. `secrets`) and `path` inside it
+/// (e.g. `apps/prod/payments`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SecretEntry {
+    pub mount: String,
+    pub path: String,
+}
+
+impl SecretEntry {
+    pub fn full_path(&self) -> String {
+        format!("{}/{}", self.mount, self.path)
+    }
+
+    pub fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    /// Directory containing the secret, `""` or ending with `/`.
+    pub fn parent_dir(&self) -> &str {
+        self.path.rfind('/').map_or("", |i| &self.path[..=i])
+    }
+}
+
+/// A directory inside a mount; `dir` is `""` (mount root) or ends with `/`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DirRef {
+    pub mount: String,
+    pub dir: String,
+}
+
+impl DirRef {
+    pub fn full_path(&self) -> String {
+        format!("{}/{}", self.mount, self.dir)
+    }
+}
+
+/// The subtrees a `--path` session is confined to: it neither crawls, reads nor
+/// browses anything outside them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scope {
+    roots: Vec<DirRef>,
+}
+
+impl Scope {
+    /// `None` without roots: an empty scope would allow nothing at all.
+    pub fn new(roots: Vec<DirRef>) -> Option<Self> {
+        (!roots.is_empty()).then_some(Self { roots })
+    }
+
+    pub fn roots(&self) -> &[DirRef] {
+        &self.roots
+    }
+
+    /// Whether `path` (a secret, or a directory ending with `/`) in `mount` lies
+    /// inside a root. `.` and `..` segments are refused outright: the HTTP client
+    /// would resolve them and climb out of the prefix that was checked here.
+    pub fn contains(&self, mount: &str, path: &str) -> bool {
+        if path.split('/').any(|s| s == "." || s == "..") {
+            return false;
+        }
+        self.roots
+            .iter()
+            .any(|r| r.mount == mount && path.starts_with(&r.dir))
+    }
+
+    pub fn is_root(&self, mount: &str, dir: &str) -> bool {
+        self.roots.iter().any(|r| r.mount == mount && r.dir == dir)
+    }
+
+    /// Roots as typed on the command line, for display and the cache file name.
+    pub fn label(&self) -> String {
+        let paths: Vec<String> = self.roots.iter().map(DirRef::full_path).collect();
+        paths.join(", ")
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Index {
+    pub mounts: Vec<String>,
+    /// Sorted, unique.
+    pub entries: Vec<SecretEntry>,
+    /// Directories that could not be listed (permission denied or error).
+    pub unlisted: Vec<DirRef>,
+    pub indexed_at: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum NodeKind {
+    Dir,
+    Unlisted,
+    Secret,
+}
+
+/// One row in the directory browser. Ordering puts directories first.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Node {
+    pub kind: NodeKind,
+    pub name: String,
+}
+
+impl Index {
+    pub fn full_paths(&self) -> Vec<String> {
+        self.entries.iter().map(SecretEntry::full_path).collect()
+    }
+
+    /// Add a secret found outside the crawl; `false` if it was already there.
+    pub fn insert(&mut self, entry: SecretEntry) -> bool {
+        match self.entries.binary_search(&entry) {
+            Ok(_) => false,
+            Err(at) => {
+                self.entries.insert(at, entry);
+                true
+            }
+        }
+    }
+
+    pub fn remove(&mut self, entry: &SecretEntry) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|e| e != entry);
+        before != self.entries.len()
+    }
+
+    /// Immediate children of `dir` in `mount`; with `mount == None`, the mounts.
+    pub fn children(&self, mount: Option<&str>, dir: &str) -> Vec<Node> {
+        let Some(mount) = mount else {
+            return self
+                .mounts
+                .iter()
+                .map(|m| Node {
+                    kind: NodeKind::Dir,
+                    name: m.clone(),
+                })
+                .collect();
+        };
+        let mut nodes = BTreeSet::new();
+        for entry in self.entries.iter().filter(|e| e.mount == mount) {
+            if let Some(rest) = entry.path.strip_prefix(dir) {
+                match rest.split_once('/') {
+                    Some((d, _)) => nodes.insert(Node {
+                        kind: NodeKind::Dir,
+                        name: d.to_owned(),
+                    }),
+                    None => nodes.insert(Node {
+                        kind: NodeKind::Secret,
+                        name: rest.to_owned(),
+                    }),
+                };
+            }
+        }
+        for unlisted in self.unlisted.iter().filter(|u| u.mount == mount) {
+            let Some(name) = unlisted
+                .dir
+                .strip_prefix(dir)
+                .and_then(|r| r.strip_suffix('/'))
+            else {
+                continue;
+            };
+            let is_dir = nodes.contains(&Node {
+                kind: NodeKind::Dir,
+                name: name.to_owned(),
+            });
+            if !name.is_empty() && !name.contains('/') && !is_dir {
+                nodes.insert(Node {
+                    kind: NodeKind::Unlisted,
+                    name: name.to_owned(),
+                });
+            }
+        }
+        nodes.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scope_contains_only_its_subtrees() {
+        let scope = Scope::new(vec![DirRef {
+            mount: "secrets".into(),
+            dir: "apps/dev/".into(),
+        }])
+        .unwrap();
+        assert!(scope.contains("secrets", "apps/dev/app"));
+        assert!(scope.contains("secrets", "apps/dev/deep/"));
+        assert!(!scope.contains("secrets", "apps/dev"));
+        assert!(!scope.contains("secrets", "apps/devx/app"));
+        assert!(!scope.contains("secrets", "apps/prod/app"));
+        assert!(!scope.contains("kv", "apps/dev/app"));
+        assert!(!scope.contains("secrets", "apps/dev/../prod/app"));
+        assert!(!scope.contains("secrets", "apps/dev/./app"));
+        assert!(scope.is_root("secrets", "apps/dev/"));
+        assert!(!scope.is_root("secrets", "apps/dev/deep/"));
+        assert_eq!(scope.label(), "secrets/apps/dev/");
+        assert_eq!(Scope::new(Vec::new()), None);
+    }
+
+    fn entry(mount: &str, path: &str) -> SecretEntry {
+        SecretEntry {
+            mount: mount.into(),
+            path: path.into(),
+        }
+    }
+
+    fn index() -> Index {
+        Index {
+            mounts: vec!["kv".into(), "secrets".into()],
+            entries: vec![
+                entry("secrets", "a/b/one"),
+                entry("secrets", "a/b/two"),
+                entry("secrets", "a/top"),
+                entry("secrets", "root-secret"),
+            ],
+            unlisted: vec![
+                DirRef {
+                    mount: "secrets".into(),
+                    dir: "a/locked/".into(),
+                },
+                DirRef {
+                    mount: "secrets".into(),
+                    dir: "a/b/".into(),
+                },
+            ],
+            indexed_at: None,
+        }
+    }
+
+    #[test]
+    fn entry_helpers() {
+        let e = entry("secrets", "a/b/one");
+        assert_eq!(e.full_path(), "secrets/a/b/one");
+        assert_eq!(e.name(), "one");
+        assert_eq!(e.parent_dir(), "a/b/");
+        assert_eq!(entry("secrets", "top").parent_dir(), "");
+    }
+
+    #[test]
+    fn children_at_root_lists_mounts() {
+        let names: Vec<_> = index()
+            .children(None, "")
+            .into_iter()
+            .map(|n| n.name)
+            .collect();
+        assert_eq!(names, ["kv", "secrets"]);
+    }
+
+    #[test]
+    fn children_dirs_first_and_unlisted_marked() {
+        let nodes = index().children(Some("secrets"), "a/");
+        assert_eq!(
+            nodes,
+            vec![
+                Node {
+                    kind: NodeKind::Dir,
+                    name: "b".into()
+                },
+                Node {
+                    kind: NodeKind::Unlisted,
+                    name: "locked".into()
+                },
+                Node {
+                    kind: NodeKind::Secret,
+                    name: "top".into()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn children_of_mount_root() {
+        let nodes = index().children(Some("secrets"), "");
+        assert_eq!(nodes.len(), 2);
+        assert_eq!(nodes[0].name, "a");
+        assert_eq!(
+            nodes[1],
+            Node {
+                kind: NodeKind::Secret,
+                name: "root-secret".into()
+            }
+        );
+    }
+}

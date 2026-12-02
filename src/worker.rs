@@ -1,0 +1,189 @@
+//! Background worker: owns the Vault client and runs requests off the UI task.
+
+use std::sync::Arc;
+
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
+
+use crate::config::{self, Profile};
+use crate::index::crawler::{self, Progress};
+use crate::index::{Index, SecretEntry};
+use crate::vault::{
+    Endpoint, RequestStats, SecretData, SecretMeta, TokenInfo, VaultClient, VaultError,
+};
+
+#[derive(Debug)]
+pub enum Command {
+    /// Re-read the token from disk, env or token helper (after `vault login`).
+    ReloadToken,
+    CheckToken,
+    Crawl,
+    ReadSecret {
+        generation: u64,
+        entry: SecretEntry,
+    },
+    /// Versions and custom metadata only, for the preview pane.
+    ReadMetadata(SecretEntry),
+}
+
+#[derive(Debug)]
+pub enum AppEvent {
+    Token(Result<TokenInfo, VaultError>),
+    CrawlProgress(Progress),
+    CrawlDone(Result<Index, VaultError>),
+    Secret {
+        generation: u64,
+        entry: SecretEntry,
+        result: Result<SecretData, VaultError>,
+    },
+    Metadata {
+        entry: SecretEntry,
+        result: Result<SecretMeta, VaultError>,
+    },
+}
+
+pub fn build_client(profile: &Profile) -> Result<VaultClient, VaultError> {
+    client_with(profile, config::load_token(profile))
+}
+
+/// Without a token the client still works: the first request reports it.
+fn client_with(
+    profile: &Profile,
+    token: Option<secrecy::SecretString>,
+) -> Result<VaultClient, VaultError> {
+    let token = token.unwrap_or_else(|| secrecy::SecretString::from(String::new()));
+    VaultClient::new(&profile.addr, token, profile.namespace.clone())
+}
+
+/// Spawns the worker for `profile`, counting its requests into `stats`. Dropping the
+/// returned sender stops it.
+pub fn spawn(
+    profile: Profile,
+    concurrency: usize,
+    stats: Arc<RequestStats>,
+    events: UnboundedSender<AppEvent>,
+) -> UnboundedSender<Command> {
+    let (tx, mut rx) = unbounded_channel::<Command>();
+    tokio::spawn(async move {
+        // Loading the token may run an external token helper (a keychain
+        // lookup that can take a while), so it runs on the blocking pool.
+        let connect = || {
+            let profile = profile.clone();
+            let stats = Arc::clone(&stats);
+            async move {
+                let blocking = profile.clone();
+                let token = tokio::task::spawn_blocking(move || config::load_token(&blocking))
+                    .await
+                    .ok()
+                    .flatten();
+                client_with(&profile, token).map(|c| Arc::new(c.with_stats(stats)))
+            }
+        };
+        let mut client = connect().await;
+        while let Some(cmd) = rx.recv().await {
+            if let Command::ReloadToken = cmd {
+                tracing::info!("token reloaded");
+                client = connect().await;
+                continue;
+            }
+            let client = match &client {
+                Ok(c) => Arc::clone(c),
+                Err(e) => {
+                    let _ = events.send(failure(cmd, e.clone()));
+                    continue;
+                }
+            };
+            let events = events.clone();
+            let roots = profile.roots.clone();
+            // The last line of defence for `--path`: whatever the UI asks for, no
+            // read leaves the scope.
+            let refused = |entry: &SecretEntry| {
+                profile
+                    .scope
+                    .as_ref()
+                    .filter(|s| !s.contains(&entry.mount, &entry.path))
+                    .map(|s| VaultError::OutOfScope(s.label()))
+            };
+            let refusal = match &cmd {
+                Command::ReadSecret { entry, .. } | Command::ReadMetadata(entry) => refused(entry),
+                _ => None,
+            };
+            if let Some(err) = refusal {
+                tracing::warn!("refused a read outside --path");
+                let _ = events.send(failure(cmd, err));
+                continue;
+            }
+            tokio::spawn(async move {
+                let event = match cmd {
+                    Command::CheckToken => AppEvent::Token(client.lookup_self().await),
+                    Command::Crawl => {
+                        let started = std::time::Instant::now();
+                        // Only the crawl sends LIST, and one crawl runs at a time, so the
+                        // difference is this crawl's directories.
+                        let listed = client.stats().sent(Endpoint::List);
+                        let result = crawl(&client, roots.as_deref(), concurrency, &events).await;
+                        let dirs = client.stats().sent(Endpoint::List) - listed;
+                        let secs = started.elapsed().as_secs_f64();
+                        match &result {
+                            Ok(index) => tracing::info!(
+                                "crawl done in {secs:.2}s: {dirs} directories listed, {} secrets, {} not listable",
+                                index.entries.len(),
+                                index.unlisted.len()
+                            ),
+                            Err(e) => tracing::warn!(
+                                "crawl failed after {secs:.2}s and {dirs} directories: {e}"
+                            ),
+                        }
+                        AppEvent::CrawlDone(result)
+                    }
+                    Command::ReadSecret { generation, entry } => {
+                        let result = client.read(&entry.mount, &entry.path).await;
+                        AppEvent::Secret {
+                            generation,
+                            entry,
+                            result,
+                        }
+                    }
+                    Command::ReadMetadata(entry) => {
+                        let result = client.metadata(&entry.mount, &entry.path).await;
+                        AppEvent::Metadata { entry, result }
+                    }
+                    Command::ReloadToken => unreachable!("handled above"),
+                };
+                let _ = events.send(event);
+            });
+        }
+    });
+    tx
+}
+
+async fn crawl(
+    client: &Arc<VaultClient>,
+    roots: Option<&[String]>,
+    concurrency: usize,
+    events: &UnboundedSender<AppEvent>,
+) -> Result<Index, VaultError> {
+    let plan = match roots {
+        Some(roots) => crawler::plan_from_roots(roots),
+        None => crawler::discover(client).await?,
+    };
+    crawler::crawl(Arc::clone(client), plan, concurrency, |p| {
+        let _ = events.send(AppEvent::CrawlProgress(p));
+    })
+    .await
+}
+
+fn failure(cmd: Command, err: VaultError) -> AppEvent {
+    match cmd {
+        Command::CheckToken | Command::ReloadToken => AppEvent::Token(Err(err)),
+        Command::Crawl => AppEvent::CrawlDone(Err(err)),
+        Command::ReadSecret { generation, entry } => AppEvent::Secret {
+            generation,
+            entry,
+            result: Err(err),
+        },
+        Command::ReadMetadata(entry) => AppEvent::Metadata {
+            entry,
+            result: Err(err),
+        },
+    }
+}

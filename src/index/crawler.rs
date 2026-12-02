@@ -1,0 +1,261 @@
+//! Recursive, bounded-concurrency crawl of KV v2 metadata (paths only).
+
+use std::collections::{BTreeSet, HashSet, VecDeque};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use serde_json::Value;
+use tokio::task::JoinSet;
+
+use super::{DirRef, Index, SecretEntry};
+use crate::vault::{VaultClient, VaultError};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Progress {
+    pub dirs: usize,
+    pub secrets: usize,
+}
+
+/// Where to start crawling.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Plan {
+    pub mounts: Vec<String>,
+    pub seeds: Vec<DirRef>,
+}
+
+/// Turn configured roots (`secrets/apps`) into seeds.
+/// The first path segment is taken as the mount.
+pub fn plan_from_roots(roots: &[String]) -> Plan {
+    let mut seeds: Vec<DirRef> = roots
+        .iter()
+        .map(|r| r.trim_matches('/'))
+        .filter(|r| !r.is_empty())
+        .map(|r| match r.split_once('/') {
+            Some((mount, dir)) => DirRef {
+                mount: mount.into(),
+                dir: format!("{dir}/"),
+            },
+            None => DirRef {
+                mount: r.into(),
+                dir: String::new(),
+            },
+        })
+        .collect();
+    seeds.sort();
+    seeds.dedup();
+    let mut mounts: Vec<String> = seeds.iter().map(|s| s.mount.clone()).collect();
+    mounts.dedup();
+    Plan { mounts, seeds }
+}
+
+/// Discover KV v2 mounts, plus listable subtrees from the token's ACL, so that
+/// a token that cannot list `secrets/` but can list `secrets/team/x/` still
+/// finds its secrets.
+pub async fn discover(client: &VaultClient) -> Result<Plan, VaultError> {
+    let mounts = client.list_kv_mounts().await?;
+    let mut seeds: Vec<DirRef> = mounts
+        .iter()
+        .map(|m| DirRef {
+            mount: m.clone(),
+            dir: String::new(),
+        })
+        .collect();
+    match client.resultant_acl().await {
+        Ok(acl) => seeds.extend(seeds_from_acl(&acl, &mounts)),
+        Err(e) if e.is_fatal() => return Err(e),
+        Err(e) => tracing::info!("resultant ACL unavailable ({e}); crawling mount roots only"),
+    }
+    seeds.sort();
+    seeds.dedup();
+    tracing::info!(
+        "discovered {} KV v2 mount(s), {} starting point(s)",
+        mounts.len(),
+        seeds.len()
+    );
+    Ok(Plan { mounts, seeds })
+}
+
+/// Extract `LIST`-able KV v2 metadata directories from a resultant ACL.
+pub fn seeds_from_acl(acl: &Value, mounts: &[String]) -> Vec<DirRef> {
+    if acl["root"] == true {
+        return Vec::new();
+    }
+    let mut by_length: Vec<&String> = mounts.iter().collect();
+    by_length.sort_by_key(|m| std::cmp::Reverse(m.len()));
+
+    let mut seeds = Vec::new();
+    for (key, is_glob) in [("exact_paths", false), ("glob_paths", true)] {
+        let Some(rules) = acl[key].as_object() else {
+            continue;
+        };
+        for (path, rule) in rules {
+            let caps: Vec<&str> = rule["capabilities"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect();
+            if !caps.contains(&"list") || caps.contains(&"deny") {
+                continue;
+            }
+            let Some((mount, rest)) = by_length.iter().find_map(|m| {
+                path.strip_prefix(&format!("{m}/metadata/"))
+                    .map(|r| (*m, r))
+            }) else {
+                continue;
+            };
+            let rest = rest.trim_end_matches('*');
+            // Cut at the first `+` wildcard segment; what precedes is a prefix.
+            let (rest, is_prefix) = match rest.find('+') {
+                Some(pos) => (&rest[..pos], true),
+                None => (rest, is_glob),
+            };
+            let dir = if is_prefix {
+                rest.rfind('/')
+                    .map_or(String::new(), |i| rest[..=i].to_owned())
+            } else if rest.is_empty() || rest.ends_with('/') {
+                rest.to_owned()
+            } else {
+                format!("{rest}/")
+            };
+            seeds.push(DirRef {
+                mount: mount.clone(),
+                dir,
+            });
+        }
+    }
+    seeds.sort();
+    seeds.dedup();
+    seeds
+}
+
+/// Breadth-first crawl from `plan.seeds`, at most `concurrency` requests in
+/// flight, each directory listed once. Directories that cannot be listed are
+/// recorded in `Index::unlisted`; fatal errors (bad token, server down) abort.
+pub async fn crawl(
+    client: Arc<VaultClient>,
+    plan: Plan,
+    concurrency: usize,
+    mut on_progress: impl FnMut(Progress),
+) -> Result<Index, VaultError> {
+    let mut pending: VecDeque<DirRef> = plan.seeds.into_iter().collect();
+    let mut visited = HashSet::new();
+    let mut entries = BTreeSet::new();
+    let mut unlisted = Vec::new();
+    let mut tasks = JoinSet::new();
+    let mut progress = Progress::default();
+
+    loop {
+        while tasks.len() < concurrency.max(1) {
+            let Some(dir) = pending.pop_front() else {
+                break;
+            };
+            if !visited.insert(dir.clone()) {
+                continue;
+            }
+            let client = Arc::clone(&client);
+            tasks.spawn(async move {
+                let result = client.list(&dir.mount, &dir.dir).await;
+                (dir, result)
+            });
+        }
+        let Some(joined) = tasks.join_next().await else {
+            break;
+        };
+        let (dir, result) = joined.map_err(|e| VaultError::Other {
+            status: 0,
+            message: format!("crawler task failed: {e}"),
+        })?;
+        progress.dirs += 1;
+        match result {
+            Ok(keys) => {
+                for key in keys {
+                    let path = format!("{}{}", dir.dir, key);
+                    if key.ends_with('/') {
+                        pending.push_back(DirRef {
+                            mount: dir.mount.clone(),
+                            dir: path,
+                        });
+                    } else if entries.insert(SecretEntry {
+                        mount: dir.mount.clone(),
+                        path,
+                    }) {
+                        progress.secrets += 1;
+                    }
+                }
+            }
+            Err(e) if e.is_fatal() => return Err(e),
+            Err(e) => {
+                tracing::debug!(dir = %dir.full_path(), "not listable: {e}");
+                unlisted.push(dir);
+            }
+        }
+        on_progress(progress);
+    }
+
+    unlisted.sort();
+    Ok(Index {
+        mounts: plan.mounts,
+        entries: entries.into_iter().collect(),
+        unlisted,
+        indexed_at: Some(SystemTime::now()),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn dir(mount: &str, dir: &str) -> DirRef {
+        DirRef {
+            mount: mount.into(),
+            dir: dir.into(),
+        }
+    }
+
+    #[test]
+    fn roots_are_split_into_mount_and_dir() {
+        let plan = plan_from_roots(&["secrets/apps/".into(), "kv".into(), "/secrets/a".into()]);
+        assert_eq!(plan.mounts, ["kv", "secrets"]);
+        assert_eq!(
+            plan.seeds,
+            [dir("kv", ""), dir("secrets", "a/"), dir("secrets", "apps/")]
+        );
+    }
+
+    #[test]
+    fn acl_seeds_keep_only_listable_metadata_paths() {
+        let acl = json!({
+            "root": false,
+            "exact_paths": {
+                "secrets/metadata/team/app": {"capabilities": ["list", "read"]},
+                "secrets/metadata/team/other/": {"capabilities": ["read"]},
+                "secrets/data/team/app": {"capabilities": ["read"]},
+                "sys/mounts": {"capabilities": ["list"]}
+            },
+            "glob_paths": {
+                "secrets/metadata/apps/prod/": {"capabilities": ["list"]},
+                "secrets/metadata/apps/pro": {"capabilities": ["list"]},
+                "secrets/metadata/apps/+/payments/*": {"capabilities": ["list"]},
+                "kv/team/metadata/x/*": {"capabilities": ["list"]},
+                "secrets/metadata/denied/*": {"capabilities": ["list", "deny"]}
+            }
+        });
+        let seeds = seeds_from_acl(&acl, &["secrets".into(), "kv/team".into()]);
+        assert_eq!(
+            seeds,
+            [
+                dir("kv/team", "x/"),
+                dir("secrets", "apps/"),
+                dir("secrets", "apps/prod/"),
+                dir("secrets", "team/app/"),
+            ]
+        );
+    }
+
+    #[test]
+    fn root_token_needs_no_acl_seeds() {
+        assert!(seeds_from_acl(&json!({"root": true}), &["secrets".into()]).is_empty());
+    }
+}

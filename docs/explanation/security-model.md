@@ -1,0 +1,50 @@
+# Security model
+
+vlt sits between you and the secrets your team depends on, so it is built around a short list of promises. This page explains each one, why it exists and how the code keeps it.
+
+## vlt can't change Vault
+
+vlt only reads. The HTTP client has exactly two verbs, `GET` and `LIST`, as an enum with no others; no public method can send anything else. A test calls every public client method against a mock server and fails if any other method arrives.
+
+This matters more than it looks. A TUI encourages fast keystrokes, and a misplaced key in a tool that can write might delete a secret or overwrite a version. With vlt, the worst a wrong key can do is show or copy something. Your token's policy is the real limit on what you can do. vlt simply never uses the write half of it.
+
+## Values stay in memory
+
+Secret values are held as `SecretString` (from the `secrecy` crate) from the moment they leave the HTTP response. That type zeroes its memory when dropped and prints as `[REDACTED]` if anyone formats it for debugging, so a value can't slip into a log line by accident. The code exposes the plain text only where it is needed: to draw a revealed field, or to put it on the clipboard.
+
+What *is* written to disk:
+
+- the **index cache**, which holds paths only, readable only by you (mode `0600`);
+- the **log**, which holds request paths and outcomes, never values, tokens or response bodies.
+
+So vlt can't leak a value through a backup, a synced home directory or a shared log.
+
+## Masked until you ask
+
+Every value shows as masked when a secret opens, including in the JSON and YAML views. Revealing is a deliberate key press per field (`r`) or per secret (`a`), and it doesn't survive leaving the secret. Opening a secret on a shared screen, or in a screen recording, shows its field names, not its contents.
+
+## The clipboard forgets
+
+Copying a value is often safer than revealing it, but a clipboard keeps things long after you've forgotten them and clipboard managers keep history. vlt clears a copied value after 30 seconds, and again when it exits, but only if the clipboard still holds what vlt put there. That way it never wipes something you copied from elsewhere in the meantime. Paths, commands and URLs aren't sensitive and are left alone.
+
+The delay is configurable (`clipboard_clear_secs`). Clipboard managers that record history are outside vlt's reach.
+
+## A token goes only to its own server
+
+vlt finds tokens the way the `vault` CLI does, with one extra guard. `VAULT_TOKEN` is used only when `VAULT_ADDR` is unset or names the profile's server. Without the guard, switching from your staging profile to production with a staging `VAULT_TOKEN` exported would send that token to the production server: harmless on its own, but it puts a credential where it doesn't belong and into another server's audit log.
+
+The token helper gets the same care: vlt runs it with `VAULT_ADDR` set to the profile's address, so a per-server helper returns the right token. Its stdin and stderr are detached so that it can neither wait for input nor draw over the screen.
+
+## Browsing doesn't read secrets
+
+Search runs on the local index, and the preview reads metadata only. You can therefore look around freely without reading any secret data. See [Audit log footprint](audit-footprint.md).
+
+## TLS
+
+The HTTP stack is rustls only. openssl and native-tls are kept out of the dependency tree by a check in CI. Certificates are verified against the operating system's trust store. There is no option to skip verification.
+
+## What vlt doesn't protect against
+
+- Someone with access to your user account can read your Vault token wherever the `vault` CLI keeps it. vlt adds no new token storage.
+- A revealed value is on screen: terminal scrollback isn't involved (vlt uses the alternate screen), but a screenshot or screen share is.
+- Memory dumps of the running process.

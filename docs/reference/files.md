@@ -1,0 +1,43 @@
+# Files on disk
+
+vlt reads one config file and writes to one cache directory. It never writes a secret value to disk.
+
+## Config file
+
+| Platform | Path |
+|---|---|
+| all | `$XDG_CONFIG_HOME/vlt/config.toml`, else `~/.config/vlt/config.toml` |
+
+Read-only; vlt never writes it. See [Configuration file](configuration.md).
+
+## Cache directory
+
+`$VLT_CACHE_DIR` if set, otherwise:
+
+| Platform | Path |
+|---|---|
+| macOS | `~/Library/Caches/vlt/` |
+| Linux | `$XDG_CACHE_HOME/vlt/`, else `~/.cache/vlt/` |
+
+### `index-<profile>.json`
+
+The path index of one profile. Characters other than letters, digits, `-` and `_` in the profile name become `_`. A session started with `--path` keeps its own file, named after the profile and the paths (`index-staging_secrets_apps_dev_.json`), so its narrow index never replaces the profile's full one.
+
+- **Contents:** a format version, the server address, the KV v2 mounts, every indexed `mount/path`, the directories that could not be listed, and when the index was built. No values, no metadata, no token.
+- **Permissions:** `0600`, written atomically (temporary file, then rename).
+- **Written:** after each crawl, and when opening a secret adds it to or removes it from the index.
+- **Read:** at startup and on a profile switch, unless `--no-cache` is given. It is ignored when its address differs from the profile's current `addr` or its format version is older. It is then replaced after the next crawl.
+
+Deleting it is safe: vlt crawls again.
+
+### `vlt.log`
+
+Application log, appended across runs: startup, profile, index cache, crawl and token events. Level set by `RUST_LOG` (default `vlt=info`). The one-line-per-request entries (method, path, outcome, time) are at debug level: the log panel (`L`) always shows them, `vlt.log` only with `RUST_LOG=vlt=debug`. Never a value, a token or a response body.
+
+## Other files vlt reads
+
+| File | Why |
+|---|---|
+| the profile's `token_file` | token |
+| `~/.vault` or `$VAULT_CONFIG_PATH` | the `token_helper` line only |
+| `~/.vault-token` | token, when no other source applies |

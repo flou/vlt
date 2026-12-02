@@ -1,0 +1,349 @@
+//! Minimal, read-only HTTP client for the Vault endpoints `vlt` needs.
+//!
+//! Read-only by construction: the only HTTP verbs this module can emit are
+//! `GET` and `LIST` (see [`Verb`]). There are no write methods.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use reqwest::{Method, StatusCode, Url};
+use secrecy::{ExposeSecret, SecretString};
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::VaultError;
+use super::stats::{Endpoint, RequestStats};
+
+#[derive(Debug, Clone, Copy)]
+enum Verb {
+    Get,
+    List,
+}
+
+impl Verb {
+    fn method(self) -> Method {
+        match self {
+            Verb::Get => Method::GET,
+            Verb::List => Method::from_bytes(b"LIST").expect("LIST is a valid HTTP method token"),
+        }
+    }
+}
+
+/// Result of `auth/token/lookup-self`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenInfo {
+    pub display_name: String,
+    /// Remaining TTL at lookup time; `None` for non-expiring tokens.
+    pub ttl: Option<Duration>,
+}
+
+/// A KV v2 secret version. Field values are kept in `SecretString` so they are
+/// zeroized on drop and never printed by `Debug`.
+#[derive(Debug)]
+pub struct SecretData {
+    pub fields: Vec<(String, SecretString)>,
+    pub version: Option<u64>,
+    pub created_time: Option<String>,
+}
+
+/// A secret's metadata (`GET {mount}/metadata/{path}`): versions and custom metadata,
+/// never values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SecretMeta {
+    pub current_version: Option<u64>,
+    pub max_versions: Option<u64>,
+    pub created_time: Option<String>,
+    pub updated_time: Option<String>,
+    pub custom: Vec<(String, String)>,
+    /// Newest first.
+    pub versions: Vec<VersionMeta>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionMeta {
+    pub version: u64,
+    pub created_time: Option<String>,
+    pub deleted: bool,
+    pub destroyed: bool,
+}
+
+pub struct VaultClient {
+    http: reqwest::Client,
+    base: Url,
+    token: SecretString,
+    namespace: Option<String>,
+    stats: Arc<RequestStats>,
+}
+
+#[derive(Deserialize)]
+struct ErrorBody {
+    #[serde(default)]
+    errors: Vec<String>,
+}
+
+impl VaultClient {
+    pub fn new(
+        addr: &str,
+        token: SecretString,
+        namespace: Option<String>,
+    ) -> Result<Self, VaultError> {
+        let base = Url::parse(addr)
+            .ok()
+            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .ok_or_else(|| VaultError::Unreachable(format!("invalid Vault address `{addr}`")))?;
+        let http = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(20))
+            .user_agent(concat!("vlt/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| VaultError::Unreachable(e.to_string()))?;
+        Ok(Self {
+            http,
+            base,
+            token,
+            namespace,
+            stats: Arc::default(),
+        })
+    }
+
+    /// Count into `stats` instead of the client's own counters, so they outlive it.
+    #[must_use]
+    pub fn with_stats(mut self, stats: Arc<RequestStats>) -> Self {
+        self.stats = stats;
+        self
+    }
+
+    /// The counters this client adds to.
+    pub fn stats(&self) -> &Arc<RequestStats> {
+        &self.stats
+    }
+
+    /// Number of HTTP requests issued so far (for diagnostics).
+    pub fn request_count(&self) -> usize {
+        self.stats.total()
+    }
+
+    fn url(&self, path: &str) -> Url {
+        let mut url = self.base.clone();
+        {
+            let mut segments = url
+                .path_segments_mut()
+                .expect("http(s) URLs always have a path");
+            segments.pop_if_empty().push("v1");
+            for segment in path.split('/').filter(|s| !s.is_empty()) {
+                segments.push(segment);
+            }
+        }
+        url
+    }
+
+    async fn request(
+        &self,
+        verb: Verb,
+        endpoint: Endpoint,
+        path: &str,
+    ) -> Result<Value, VaultError> {
+        let _in_flight = self.stats.start(endpoint);
+        let started = Instant::now();
+        let result = self.send(verb, path).await;
+        let ms = started.elapsed().as_millis() as u64;
+        // Paths and statuses only: a response body may hold secret values.
+        match &result {
+            Ok(_) => tracing::debug!("{} {path} ok, {ms}ms", verb.method()),
+            Err(e) => {
+                self.stats.fail();
+                tracing::debug!("{} {path} failed, {ms}ms: {e}", verb.method());
+            }
+        }
+        result
+    }
+
+    async fn send(&self, verb: Verb, path: &str) -> Result<Value, VaultError> {
+        let mut req = self
+            .http
+            .request(verb.method(), self.url(path))
+            .header("X-Vault-Token", self.token.expose_secret())
+            .header("X-Vault-Request", "true");
+        if let Some(ns) = &self.namespace {
+            req = req.header("X-Vault-Namespace", ns);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| VaultError::Unreachable(error_chain(&e)))?;
+        let status = resp.status();
+        if status.is_success() {
+            if status == StatusCode::NO_CONTENT {
+                return Ok(Value::Null);
+            }
+            return resp.json().await.map_err(|e| VaultError::Other {
+                status: status.as_u16(),
+                message: format!("invalid JSON response: {e}"),
+            });
+        }
+        let message = resp
+            .json::<ErrorBody>()
+            .await
+            .map(|b| b.errors.join("; "))
+            .unwrap_or_default();
+        Err(match status {
+            StatusCode::FORBIDDEN => VaultError::Forbidden,
+            StatusCode::NOT_FOUND => VaultError::NotFound,
+            StatusCode::UNAUTHORIZED => VaultError::Unauthenticated,
+            _ => VaultError::Other {
+                status: status.as_u16(),
+                message,
+            },
+        })
+    }
+
+    /// `GET auth/token/lookup-self`. A 403 here means the token itself is bad.
+    pub async fn lookup_self(&self) -> Result<TokenInfo, VaultError> {
+        let body = self
+            .request(Verb::Get, Endpoint::LookupSelf, "auth/token/lookup-self")
+            .await
+            .map_err(|e| match e {
+                VaultError::Forbidden => VaultError::Unauthenticated,
+                other => other,
+            })?;
+        let data = &body["data"];
+        let ttl = data["ttl"]
+            .as_u64()
+            .filter(|t| *t > 0)
+            .map(Duration::from_secs);
+        let display_name = data["display_name"].as_str().unwrap_or("token").to_owned();
+        Ok(TokenInfo { display_name, ttl })
+    }
+
+    /// KV v2 mounts visible to the token (`GET sys/internal/ui/mounts`),
+    /// returned without trailing slash, sorted.
+    pub async fn list_kv_mounts(&self) -> Result<Vec<String>, VaultError> {
+        let body = self
+            .request(Verb::Get, Endpoint::Mounts, "sys/internal/ui/mounts")
+            .await?;
+        let mut mounts: Vec<String> = body["data"]["secret"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(_, m)| m["type"] == "kv" && m["options"]["version"] == "2")
+            .map(|(path, _)| path.trim_end_matches('/').to_owned())
+            .collect();
+        mounts.sort();
+        Ok(mounts)
+    }
+
+    /// The token's resultant ACL (`GET sys/internal/ui/resultant-acl`), used to
+    /// find listable subtrees when a mount root cannot be listed.
+    pub async fn resultant_acl(&self) -> Result<Value, VaultError> {
+        let mut body = self
+            .request(Verb::Get, Endpoint::Acl, "sys/internal/ui/resultant-acl")
+            .await?;
+        Ok(body["data"].take())
+    }
+
+    /// `LIST {mount}/metadata/{dir}`: immediate children, directories end with `/`.
+    /// A 404 (empty or missing directory) yields an empty list.
+    pub async fn list(&self, mount: &str, dir: &str) -> Result<Vec<String>, VaultError> {
+        match self
+            .request(
+                Verb::List,
+                Endpoint::List,
+                &format!("{mount}/metadata/{dir}"),
+            )
+            .await
+        {
+            Ok(body) => Ok(body["data"]["keys"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|k| k.as_str().map(str::to_owned))
+                .collect()),
+            Err(VaultError::NotFound) => Ok(Vec::new()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `GET {mount}/metadata/{path}`: versions and custom metadata, no values.
+    pub async fn metadata(&self, mount: &str, path: &str) -> Result<SecretMeta, VaultError> {
+        let body = self
+            .request(
+                Verb::Get,
+                Endpoint::Metadata,
+                &format!("{mount}/metadata/{path}"),
+            )
+            .await?;
+        let data = &body["data"];
+        let text = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned);
+        let mut versions: Vec<VersionMeta> = data["versions"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter_map(|(n, v)| {
+                Some(VersionMeta {
+                    version: n.parse().ok()?,
+                    created_time: text(&v["created_time"]),
+                    deleted: text(&v["deletion_time"]).is_some(),
+                    destroyed: v["destroyed"].as_bool().unwrap_or(false),
+                })
+            })
+            .collect();
+        versions.sort_by_key(|v| std::cmp::Reverse(v.version));
+        let custom = data["custom_metadata"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| {
+                (
+                    k.clone(),
+                    v.as_str().map_or_else(|| v.to_string(), str::to_owned),
+                )
+            })
+            .collect();
+        Ok(SecretMeta {
+            current_version: data["current_version"].as_u64(),
+            max_versions: data["max_versions"].as_u64().filter(|n| *n > 0),
+            created_time: text(&data["created_time"]),
+            updated_time: text(&data["updated_time"]),
+            custom,
+            versions,
+        })
+    }
+
+    /// `GET {mount}/data/{path}`: the current version of a secret.
+    pub async fn read(&self, mount: &str, path: &str) -> Result<SecretData, VaultError> {
+        let mut body = self
+            .request(Verb::Get, Endpoint::Read, &format!("{mount}/data/{path}"))
+            .await?;
+        let data = body["data"].take();
+        let fields = match &data["data"] {
+            Value::Object(map) => map
+                .iter()
+                .map(|(k, v)| {
+                    let text = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    (k.clone(), SecretString::from(text))
+                })
+                .collect(),
+            // A soft-deleted current version has `data: null`.
+            _ => return Err(VaultError::NotFound),
+        };
+        Ok(SecretData {
+            fields,
+            version: data["metadata"]["version"].as_u64(),
+            created_time: data["metadata"]["created_time"].as_str().map(str::to_owned),
+        })
+    }
+}
+
+fn error_chain(err: &dyn std::error::Error) -> String {
+    let mut msg = err.to_string();
+    let mut source = err.source();
+    while let Some(s) = source {
+        msg.push_str(": ");
+        msg.push_str(&s.to_string());
+        source = s.source();
+    }
+    msg
+}

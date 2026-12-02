@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+#MISE description="Regenerate docs/keys.md from the keymap."
+# The page is rendered by src/docs.rs from the same table dispatch and the help popup
+# use; a test fails when the checked-in copy is stale.
+
+set -Eeuo pipefail
+
+cd "${MISE_PROJECT_ROOT:-$(dirname "$0")/..}"
+
+VLT_UPDATE_DOCS=1 cargo test --lib docs:: --quiet

@@ -1,0 +1,307 @@
+//! Client and crawler against a fake Vault (wiremock).
+
+use std::sync::Arc;
+
+use secrecy::{ExposeSecret, SecretString};
+use serde_json::json;
+use vlt::index::crawler::{self, Plan};
+use vlt::index::{DirRef, SecretEntry};
+use vlt::vault::{Endpoint, RequestStats, VaultClient, VaultError};
+use wiremock::matchers::{header, method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+fn client(server: &MockServer) -> Arc<VaultClient> {
+    Arc::new(VaultClient::new(&server.uri(), SecretString::from("t0ken".to_owned()), None).unwrap())
+}
+
+async fn list(server: &MockServer, url: &str, keys: &[&str]) {
+    Mock::given(method("LIST"))
+        .and(path(url))
+        .and(header("X-Vault-Token", "t0ken"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {"keys": keys}})))
+        .mount(server)
+        .await;
+}
+
+async fn status(server: &MockServer, verb: &str, url: &str, code: u16) {
+    Mock::given(method(verb))
+        .and(path(url))
+        .respond_with(
+            ResponseTemplate::new(code).set_body_json(json!({"errors": ["permission denied"]})),
+        )
+        .mount(server)
+        .await;
+}
+
+/// Fake tree:
+/// secrets/
+///   app/            (listable)
+///     db            secret
+///     nested/       (listable) -> token
+///   locked/         (403)
+///   team/x/         (only listable via ACL seed, `team/` itself is 403)
+///     cert
+async fn vault_tree(server: &MockServer) {
+    Mock::given(method("GET"))
+        .and(path("/v1/sys/internal/ui/mounts"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!({"data": {"secret": {
+                "secrets/": {"type": "kv", "options": {"version": "2"}},
+                "old/": {"type": "kv", "options": {"version": "1"}},
+                "pki/": {"type": "pki", "options": null}
+            }}})),
+        )
+        .mount(server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/sys/internal/ui/resultant-acl"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+            "root": false,
+            "exact_paths": {},
+            "glob_paths": {"secrets/metadata/team/x/*": {"capabilities": ["list", "read"]}}
+        }})))
+        .mount(server)
+        .await;
+    list(
+        server,
+        "/v1/secrets/metadata",
+        &["app/", "locked/", "team/"],
+    )
+    .await;
+    list(server, "/v1/secrets/metadata/app", &["db", "nested/"]).await;
+    list(server, "/v1/secrets/metadata/app/nested", &["token"]).await;
+    status(server, "LIST", "/v1/secrets/metadata/locked", 403).await;
+    status(server, "LIST", "/v1/secrets/metadata/team", 403).await;
+    list(server, "/v1/secrets/metadata/team/x", &["cert"]).await;
+}
+
+#[tokio::test]
+async fn discover_and_crawl_whole_tree() {
+    let server = MockServer::start().await;
+    vault_tree(&server).await;
+    let client = client(&server);
+
+    let plan = crawler::discover(&client).await.unwrap();
+    assert_eq!(plan.mounts, ["secrets"]);
+    assert_eq!(
+        plan.seeds,
+        [
+            DirRef {
+                mount: "secrets".into(),
+                dir: "".into()
+            },
+            DirRef {
+                mount: "secrets".into(),
+                dir: "team/x/".into()
+            },
+        ]
+    );
+
+    let mut last = None;
+    let index = crawler::crawl(Arc::clone(&client), plan, 3, |p| last = Some(p))
+        .await
+        .unwrap();
+    let paths: Vec<_> = index.entries.iter().map(SecretEntry::full_path).collect();
+    assert_eq!(
+        paths,
+        [
+            "secrets/app/db",
+            "secrets/app/nested/token",
+            "secrets/team/x/cert"
+        ]
+    );
+    let unlisted: Vec<_> = index.unlisted.iter().map(DirRef::full_path).collect();
+    assert_eq!(unlisted, ["secrets/locked/", "secrets/team/"]);
+    assert_eq!(last.unwrap().secrets, 3);
+    // Every directory is listed exactly once (team/x/ is reached via seed only).
+    assert_eq!(client.request_count(), 2 + 6);
+    let stats = client.stats();
+    assert_eq!(stats.sent(Endpoint::Mounts), 1);
+    assert_eq!(stats.sent(Endpoint::Acl), 1);
+    assert_eq!(stats.sent(Endpoint::List), 6);
+    assert_eq!(stats.failed(), 2, "the two 403 directories");
+    assert_eq!(stats.in_flight(), 0);
+}
+
+/// A token reload builds a new client; shared counters keep the session's totals.
+#[tokio::test]
+async fn shared_stats_outlive_the_client() {
+    let server = MockServer::start().await;
+    list(&server, "/v1/secrets/metadata/app", &["db"]).await;
+    let stats = Arc::<RequestStats>::default();
+    for _ in 0..2 {
+        let c = VaultClient::new(&server.uri(), SecretString::from("t0ken".to_owned()), None)
+            .unwrap()
+            .with_stats(Arc::clone(&stats));
+        c.list("secrets", "app/").await.unwrap();
+    }
+    assert_eq!(stats.sent(Endpoint::List), 2);
+    assert_eq!(stats.total(), 2);
+}
+
+#[tokio::test]
+async fn crawl_aborts_on_bad_token() {
+    let server = MockServer::start().await;
+    status(&server, "LIST", "/v1/secrets/metadata", 401).await;
+    let plan = Plan {
+        mounts: vec!["secrets".into()],
+        seeds: vec![DirRef {
+            mount: "secrets".into(),
+            dir: "".into(),
+        }],
+    };
+    let err = crawler::crawl(client(&server), plan, 2, |_| {})
+        .await
+        .unwrap_err();
+    assert_eq!(err, VaultError::Unauthenticated);
+}
+
+#[tokio::test]
+async fn read_secret_and_error_classes() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/secrets/data/app/db"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+            "data": {"PASSWORD": "hunter2", "PORT": 5432},
+            "metadata": {"version": 7, "created_time": "2026-11-29T18:30:00.123Z"}
+        }})))
+        .mount(&server)
+        .await;
+    status(&server, "GET", "/v1/secrets/data/app/forbidden", 403).await;
+    status(&server, "GET", "/v1/secrets/data/app/gone", 404).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/secrets/data/app/deleted"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data": {"data": null, "metadata": {}}})),
+        )
+        .mount(&server)
+        .await;
+    status(&server, "GET", "/v1/auth/token/lookup-self", 403).await;
+
+    let c = client(&server);
+    let secret = c.read("secrets", "app/db").await.unwrap();
+    assert_eq!(secret.version, Some(7));
+    let fields: Vec<_> = secret
+        .fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.expose_secret()))
+        .collect();
+    assert_eq!(fields, [("PASSWORD", "hunter2"), ("PORT", "5432")]);
+    assert!(
+        !format!("{secret:?}").contains("hunter2"),
+        "Debug must not leak secret values"
+    );
+
+    assert_eq!(
+        c.read("secrets", "app/forbidden").await.unwrap_err(),
+        VaultError::Forbidden
+    );
+    assert_eq!(
+        c.read("secrets", "app/gone").await.unwrap_err(),
+        VaultError::NotFound
+    );
+    assert_eq!(
+        c.read("secrets", "app/deleted").await.unwrap_err(),
+        VaultError::NotFound
+    );
+    assert_eq!(
+        c.lookup_self().await.unwrap_err(),
+        VaultError::Unauthenticated
+    );
+    assert_eq!(
+        c.list("secrets", "missing/").await.unwrap(),
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn unreachable_server_is_reported() {
+    let c = VaultClient::new(
+        "http://127.0.0.1:1",
+        SecretString::from("t".to_owned()),
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        c.lookup_self().await,
+        Err(VaultError::Unreachable(_))
+    ));
+    assert!(VaultClient::new("localhost:8200", SecretString::from("t".to_owned()), None).is_err());
+}
+
+/// The read-only guarantee: exercising every public client method must only
+/// ever produce GET and LIST requests.
+#[tokio::test]
+async fn client_only_ever_sends_get_or_list() {
+    let server = MockServer::start().await;
+    vault_tree(&server).await;
+    Mock::given(method("GET"))
+        .and(path("/v1/auth/token/lookup-self"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"data": {"display_name": "oidc-me", "ttl": 3600}})),
+        )
+        .mount(&server)
+        .await;
+    let c = client(&server);
+
+    let token = c.lookup_self().await.unwrap();
+    assert_eq!(token.display_name, "oidc-me");
+    let _ = c.list_kv_mounts().await;
+    let _ = c.resultant_acl().await;
+    let _ = c.list("secrets", "app/").await;
+    let _ = c.read("secrets", "app/db").await;
+    let plan = crawler::discover(&c).await.unwrap();
+    crawler::crawl(Arc::clone(&c), plan, 4, |_| {})
+        .await
+        .unwrap();
+
+    let requests = server.received_requests().await.unwrap();
+    assert!(!requests.is_empty());
+    for req in requests {
+        assert!(
+            matches!(req.method.as_str(), "GET" | "LIST"),
+            "vlt must be read-only, but sent {} {}",
+            req.method,
+            req.url
+        );
+    }
+}
+
+#[tokio::test]
+async fn metadata_has_versions_newest_first_and_no_values() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1/secrets/metadata/app/db"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+            "current_version": 3,
+            "max_versions": 0,
+            "created_time": "2026-01-01T00:00:00Z",
+            "updated_time": "2026-11-20T10:21:58Z",
+            "custom_metadata": {"owner": "payments"},
+            "versions": {
+                "1": {"created_time": "2026-01-01T00:00:00Z", "deletion_time": "", "destroyed": true},
+                "2": {"created_time": "2026-06-01T00:00:00Z", "deletion_time": "2026-07-01T00:00:00Z", "destroyed": false},
+                "3": {"created_time": "2026-11-20T10:21:58Z", "deletion_time": "", "destroyed": false}
+            }
+        }})))
+        .mount(&server)
+        .await;
+    let meta = client(&server).metadata("secrets", "app/db").await.unwrap();
+    assert_eq!(meta.current_version, Some(3));
+    assert_eq!(meta.max_versions, None);
+    assert_eq!(
+        meta.custom,
+        vec![("owner".to_owned(), "payments".to_owned())]
+    );
+    let versions: Vec<_> = meta
+        .versions
+        .iter()
+        .map(|v| (v.version, v.deleted, v.destroyed))
+        .collect();
+    assert_eq!(
+        versions,
+        [(3, false, false), (2, true, false), (1, false, true)]
+    );
+}

@@ -1,0 +1,601 @@
+//! Profiles and settings: `~/.config/vlt/config.toml`, falling back to `VAULT_ADDR`.
+//!
+//! ```toml
+//! refresh_secs = 1800          # background re-index interval
+//! clipboard_clear_secs = 30    # 0 disables auto-clear
+//! default_profile = "staging"
+//!
+//! [[profile]]
+//! name = "staging"
+//! addr = "https://vault.staging.example"
+//! # namespace = "team"
+//! # roots = ["secrets/apps"]   # crawl only these subtrees
+//! # token_file = "~/.vault-token-staging"
+//! # color = "red"                  # accent colour: a name or "#rrggbb"
+//! # refresh_secs = 600             # any of the three top-level settings
+//! #                                # above can be overridden per profile
+//!
+//! [keys.list]                  # remap keys, see docs/keys.md
+//! down = ["j", "ctrl-e"]
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use ratatui::style::Color;
+use secrecy::SecretString;
+use serde::{Deserialize, Deserializer};
+
+use crate::index::Scope;
+use crate::index::crawler;
+use crate::keymap::{self, Keymap, UserKeys};
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub name: String,
+    pub addr: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+    /// Crawl only these `mount/dir` roots instead of auto-discovery.
+    #[serde(default)]
+    pub roots: Option<Vec<String>>,
+    #[serde(default)]
+    pub token_file: Option<PathBuf>,
+    /// Accent colour, so that servers (prod, staging…) are told apart at a glance.
+    #[serde(default, deserialize_with = "color")]
+    pub color: Option<Color>,
+    /// Overrides of the top-level settings, for this server only.
+    #[serde(default)]
+    pub refresh_secs: Option<u64>,
+    #[serde(default)]
+    pub clipboard_clear_secs: Option<u64>,
+    #[serde(default)]
+    pub concurrency: Option<usize>,
+    /// Set by `--path`, never from the file: unlike `roots`, which only picks
+    /// where the crawl starts, a scope also refuses reads outside it.
+    #[serde(skip)]
+    pub scope: Option<Scope>,
+}
+
+impl Profile {
+    /// Name of this profile's index cache. A scoped session keeps its own, so
+    /// that its narrow index never replaces the full one.
+    pub fn cache_name(&self) -> String {
+        match &self.scope {
+            Some(scope) => format!("{}@{}", self.name, scope.label()),
+            None => self.name.clone(),
+        }
+    }
+}
+
+fn color<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Color>, D::Error> {
+    let name = String::deserialize(d)?;
+    name.parse().map(Some).map_err(|_| {
+        serde::de::Error::custom(format!(
+            "invalid colour `{name}`: use a name like \"red\" or a hex code like \"#d33682\""
+        ))
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileConfig {
+    default_profile: Option<String>,
+    refresh_secs: Option<u64>,
+    clipboard_clear_secs: Option<u64>,
+    concurrency: Option<usize>,
+    #[serde(default, rename = "profile")]
+    profiles: Vec<Profile>,
+    #[serde(default)]
+    keys: UserKeys,
+}
+
+#[derive(Debug, Clone)]
+pub struct Config {
+    pub profiles: Vec<Profile>,
+    pub active: usize,
+    pub keymap: Keymap,
+    // Top-level settings; the active profile's own values take precedence.
+    refresh_secs: Option<u64>,
+    clipboard_clear_secs: Option<u64>,
+    concurrency: Option<usize>,
+}
+
+impl Config {
+    pub fn profile(&self) -> &Profile {
+        &self.profiles[self.active]
+    }
+
+    /// How old the index may get before a background re-crawl.
+    pub fn refresh(&self) -> Duration {
+        let secs = self.profile().refresh_secs.or(self.refresh_secs);
+        Duration::from_secs(secs.unwrap_or(1800).max(30))
+    }
+
+    /// How long a copied secret stays on the clipboard; zero keeps it.
+    pub fn clipboard_clear(&self) -> Duration {
+        let secs = self
+            .profile()
+            .clipboard_clear_secs
+            .or(self.clipboard_clear_secs);
+        Duration::from_secs(secs.unwrap_or(30))
+    }
+
+    /// Requests in flight during a crawl.
+    pub fn concurrency(&self) -> usize {
+        let n = self.profile().concurrency.or(self.concurrency);
+        n.unwrap_or(6).clamp(1, 32)
+    }
+
+    /// Confines the active profile to `paths` (`--path`, each `mount/dir`): only
+    /// they are crawled, read and browsed. Other profiles are left as they are.
+    pub fn confine(&mut self, paths: &[String]) -> anyhow::Result<()> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        if let Some(bad) = paths
+            .iter()
+            .find(|p| p.split('/').any(|s| s == "." || s == ".."))
+        {
+            bail!("--path {bad}: `.` and `..` segments are not allowed");
+        }
+        let plan = crawler::plan_from_roots(paths);
+        let scope = Scope::new(plan.seeds).context("--path needs a `mount/dir` path")?;
+        let profile = &mut self.profiles[self.active];
+        profile.roots = Some(paths.to_vec());
+        profile.scope = Some(scope);
+        Ok(())
+    }
+
+    pub fn default_path() -> Option<PathBuf> {
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| directories::BaseDirs::new().map(|d| d.home_dir().join(".config")))?;
+        Some(base.join("vlt").join("config.toml"))
+    }
+
+    pub fn load(
+        path: Option<&Path>,
+        cli_profile: Option<&str>,
+        cli_addr: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let explicit = path.is_some();
+        let path = path.map(Path::to_path_buf).or_else(Self::default_path);
+        let file = match path {
+            Some(p) if p.exists() => {
+                let text = std::fs::read_to_string(&p)
+                    .with_context(|| format!("reading {}", p.display()))?;
+                toml::from_str(&text).with_context(|| format!("parsing {}", p.display()))?
+            }
+            Some(p) if explicit => bail!("config file {} does not exist", p.display()),
+            _ => FileConfig::default(),
+        };
+        resolve(
+            file,
+            cli_profile,
+            cli_addr,
+            std::env::var("VAULT_ADDR").ok(),
+        )
+    }
+}
+
+fn host_of(addr: &str) -> String {
+    reqwest::Url::parse(addr)
+        .ok()
+        .and_then(|u| u.host_str().map(str::to_owned))
+        .unwrap_or_else(|| addr.to_owned())
+}
+
+fn adhoc(addr: &str) -> Profile {
+    Profile {
+        name: host_of(addr),
+        addr: addr.to_owned(),
+        namespace: None,
+        roots: None,
+        token_file: None,
+        color: None,
+        refresh_secs: None,
+        clipboard_clear_secs: None,
+        concurrency: None,
+        scope: None,
+    }
+}
+
+/// Picks the active profile: `--addr` (its profile if one has that address),
+/// then `--profile`, then `default_profile`, then the profile matching
+/// `VAULT_ADDR`, then the first one; without profiles, `VAULT_ADDR` alone.
+pub fn resolve(
+    file: FileConfig,
+    cli_profile: Option<&str>,
+    cli_addr: Option<&str>,
+    env_addr: Option<String>,
+) -> anyhow::Result<Config> {
+    let mut profiles = file.profiles;
+    let by_addr =
+        |profiles: &[Profile], addr: &str| profiles.iter().position(|p| same_addr(&p.addr, addr));
+    let active = if let Some(addr) = cli_addr {
+        // A known server keeps its settings and colour.
+        by_addr(&profiles, addr).unwrap_or_else(|| {
+            profiles.insert(0, adhoc(addr));
+            0
+        })
+    } else if let Some(name) = cli_profile.or(file.default_profile.as_deref()) {
+        profiles
+            .iter()
+            .position(|p| p.name == name)
+            .with_context(|| {
+                let known: Vec<_> = profiles.iter().map(|p| p.name.as_str()).collect();
+                format!("unknown profile `{name}` (known: {})", known.join(", "))
+            })?
+    } else if let Some(i) = env_addr.as_deref().and_then(|a| by_addr(&profiles, a)) {
+        i
+    } else if !profiles.is_empty() {
+        0
+    } else if let Some(addr) = env_addr.as_deref() {
+        profiles.push(adhoc(addr));
+        0
+    } else {
+        bail!(
+            "no Vault address: set VAULT_ADDR, pass --addr, or add a [[profile]] to ~/.config/vlt/config.toml"
+        );
+    };
+    let keymap = keymap::resolve(&file.keys).context("in the [keys] tables")?;
+    Ok(Config {
+        keymap,
+        profiles,
+        active,
+        refresh_secs: file.refresh_secs,
+        clipboard_clear_secs: file.clipboard_clear_secs,
+        concurrency: file.concurrency,
+    })
+}
+
+/// Token lookup, following the Vault CLI so that several servers work side by
+/// side:
+///
+/// 1. the profile's `token_file`;
+/// 2. `VAULT_TOKEN`, but only when `VAULT_ADDR` is unset or names this
+///    profile's server, so a token is never sent to another Vault;
+/// 3. the `token_helper` from the Vault CLI config (`$VAULT_CONFIG_PATH`, else
+///    `~/.vault`), run as `<helper> get` with `VAULT_ADDR` set to the
+///    profile's address (e.g. vault-token-helper, which stores one token per
+///    server);
+/// 4. without a helper, `~/.vault-token` (written by `vault login`).
+pub fn load_token(profile: &Profile) -> Option<SecretString> {
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    let token = if let Some(file) = &profile.token_file {
+        read_token(&expand_home(file, home.as_deref()))
+    } else if let Some(t) = env_token(
+        profile,
+        std::env::var("VAULT_TOKEN").ok(),
+        std::env::var("VAULT_ADDR").ok(),
+    ) {
+        Some(t)
+    } else if let Some(helper) = token_helper(home.as_deref()) {
+        run_helper(&helper, profile)
+    } else {
+        home.and_then(|h| read_token(&h.join(".vault-token")))
+    };
+    token.map(SecretString::from)
+}
+
+fn read_token(path: &Path) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|t| t.trim().to_owned())
+        .filter(|t| !t.is_empty())
+}
+
+fn expand_home(path: &Path, home: Option<&Path>) -> PathBuf {
+    match (path.strip_prefix("~"), home) {
+        (Ok(rest), Some(home)) => home.join(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
+fn same_addr(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// `VAULT_TOKEN` belongs to the server in `VAULT_ADDR`; use it for another
+/// profile and the token leaks to the wrong Vault.
+fn env_token(profile: &Profile, token: Option<String>, addr: Option<String>) -> Option<String> {
+    let token = token.filter(|t| !t.is_empty())?;
+    match addr.filter(|a| !a.is_empty()) {
+        Some(addr) if !same_addr(&addr, &profile.addr) => None,
+        _ => Some(token),
+    }
+}
+
+/// The external token helper configured for the Vault CLI, if any.
+fn token_helper(home: Option<&Path>) -> Option<PathBuf> {
+    let config = std::env::var_os("VAULT_CONFIG_PATH")
+        .map(PathBuf::from)
+        .or_else(|| home.map(|h| h.join(".vault")))?;
+    let text = std::fs::read_to_string(config).ok()?;
+    parse_token_helper(&text).map(|p| expand_home(Path::new(&p), home))
+}
+
+/// Reads `token_helper = "…"` from a Vault CLI config, in HCL or JSON.
+/// The file holds nothing else vlt needs, so a full HCL parser isn't worth it.
+fn parse_token_helper(text: &str) -> Option<String> {
+    text.lines().find_map(|line| {
+        let line = line.trim();
+        let rest = line
+            .strip_prefix("token_helper")
+            .or_else(|| line.strip_prefix("\"token_helper\""))?;
+        let rest = rest.trim_start().strip_prefix(['=', ':'])?.trim();
+        let value = rest.strip_prefix('"')?;
+        let value = &value[..value.find('"')?];
+        (!value.is_empty()).then(|| value.to_owned())
+    })
+}
+
+/// Runs `<helper> get` for the profile's server, as the Vault CLI does.
+/// stdin and stderr are detached so a helper can neither wait for input nor
+/// draw over the TUI.
+fn run_helper(helper: &Path, profile: &Profile) -> Option<String> {
+    let mut cmd = std::process::Command::new(helper);
+    cmd.arg("get")
+        .env("VAULT_ADDR", &profile.addr)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    match &profile.namespace {
+        Some(ns) => cmd.env("VAULT_NAMESPACE", ns),
+        None => cmd.env_remove("VAULT_NAMESPACE"),
+    };
+    match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let token = String::from_utf8(out.stdout).ok()?.trim().to_owned();
+            (!token.is_empty()).then_some(token)
+        }
+        Ok(out) => {
+            tracing::warn!(helper = %helper.display(), status = %out.status, "token helper failed");
+            None
+        }
+        Err(e) => {
+            tracing::warn!(helper = %helper.display(), error = %e, "token helper did not run");
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file(toml: &str) -> FileConfig {
+        toml::from_str(toml).unwrap()
+    }
+
+    const TWO: &str = r#"
+        refresh_secs = 600
+        [[profile]]
+        name = "staging"
+        addr = "https://vault.staging.example"
+        [[profile]]
+        name = "playground"
+        addr = "https://vault.playground.example"
+        roots = ["secrets/apps"]
+    "#;
+
+    #[test]
+    fn env_addr_only() {
+        let c = resolve(
+            FileConfig::default(),
+            None,
+            None,
+            Some("https://vault.x.example:8200".into()),
+        )
+        .unwrap();
+        assert_eq!(c.profile().name, "vault.x.example");
+        assert_eq!(c.refresh(), Duration::from_secs(1800));
+        assert_eq!(c.concurrency(), 6);
+    }
+
+    #[test]
+    fn nothing_configured_is_an_error() {
+        assert!(resolve(FileConfig::default(), None, None, None).is_err());
+    }
+
+    #[test]
+    fn profile_selection_order() {
+        let env = Some("https://vault.playground.example".to_owned());
+        assert_eq!(
+            resolve(file(TWO), None, None, env.clone())
+                .unwrap()
+                .profile()
+                .name,
+            "playground"
+        );
+        assert_eq!(
+            resolve(file(TWO), Some("staging"), None, env.clone())
+                .unwrap()
+                .profile()
+                .name,
+            "staging"
+        );
+        assert_eq!(
+            resolve(file(TWO), None, None, None).unwrap().profile().name,
+            "staging"
+        );
+        assert!(resolve(file(TWO), Some("nope"), None, None).is_err());
+        let c = resolve(
+            file(TWO),
+            Some("staging"),
+            Some("http://127.0.0.1:8200"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.profile().addr, "http://127.0.0.1:8200");
+        assert_eq!(c.profiles.len(), 3);
+        assert_eq!(c.refresh(), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn addr_picks_the_matching_profile() {
+        let c = resolve(
+            file(TWO),
+            None,
+            Some("https://vault.playground.example/"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(c.profile().name, "playground");
+        assert_eq!(c.profiles.len(), 2);
+        let env = Some("https://vault.playground.example/".to_owned());
+        assert_eq!(
+            resolve(file(TWO), None, None, env).unwrap().profile().name,
+            "playground"
+        );
+    }
+
+    #[test]
+    fn path_confines_the_active_profile_only() {
+        let mut c = resolve(file(TWO), Some("playground"), None, None).unwrap();
+        c.confine(&[]).unwrap();
+        assert_eq!(c.profile().scope, None);
+        assert_eq!(c.profile().cache_name(), "playground");
+
+        c.confine(&["secrets/apps/dev/".into()]).unwrap();
+        let p = c.profile();
+        assert_eq!(
+            p.roots.as_deref(),
+            Some(&["secrets/apps/dev/".to_owned()][..])
+        );
+        assert!(
+            p.scope
+                .as_ref()
+                .unwrap()
+                .contains("secrets", "apps/dev/payments")
+        );
+        assert_eq!(p.cache_name(), "playground@secrets/apps/dev/");
+        assert_eq!(c.profiles[0].scope, None);
+
+        assert!(c.confine(&["secrets/a/../b".into()]).is_err());
+        assert!(c.confine(&["/".into()]).is_err());
+    }
+
+    #[test]
+    fn profile_settings_override_the_top_level() {
+        let toml = r##"
+            refresh_secs = 600
+            clipboard_clear_secs = 20
+            [[profile]]
+            name = "prod"
+            addr = "https://vault.prod.example"
+            color = "#d33682"
+            refresh_secs = 7200
+            clipboard_clear_secs = 5
+            concurrency = 2
+            [[profile]]
+            name = "dev"
+            addr = "https://vault.dev.example"
+            color = "light-green"
+        "##;
+        let mut c = resolve(file(toml), Some("prod"), None, None).unwrap();
+        assert_eq!(c.profile().color, Some(Color::Rgb(0xd3, 0x36, 0x82)));
+        assert_eq!(c.refresh(), Duration::from_secs(7200));
+        assert_eq!(c.clipboard_clear(), Duration::from_secs(5));
+        assert_eq!(c.concurrency(), 2);
+        c.active = 1;
+        assert_eq!(c.profile().color, Some(Color::LightGreen));
+        assert_eq!(c.refresh(), Duration::from_secs(600));
+        assert_eq!(c.clipboard_clear(), Duration::from_secs(20));
+        assert_eq!(c.concurrency(), 6);
+    }
+
+    #[test]
+    fn bad_colour_is_rejected() {
+        let err = toml::from_str::<FileConfig>(
+            "[[profile]]\nname = \"x\"\naddr = \"http://v\"\ncolor = \"blurple\"",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("invalid colour `blurple`"));
+    }
+
+    #[test]
+    fn key_tables_are_validated() {
+        let ok = resolve(
+            file("[keys.list]\ndown = [\"ctrl-e\"]"),
+            None,
+            None,
+            Some("http://v".into()),
+        );
+        assert!(ok.is_ok());
+        let err = resolve(
+            file("[keys.list]\nfly = [\"x\"]"),
+            None,
+            None,
+            Some("http://v".into()),
+        );
+        assert!(format!("{:#}", err.unwrap_err()).contains("unknown action"));
+    }
+
+    fn profile(addr: &str) -> Profile {
+        adhoc(addr)
+    }
+
+    #[test]
+    fn env_token_only_for_its_own_server() {
+        let p = profile("https://vault.a.example");
+        let t = || Some("s.tok".to_owned());
+        assert_eq!(env_token(&p, t(), None).as_deref(), Some("s.tok"));
+        assert_eq!(
+            env_token(&p, t(), Some("https://vault.a.example/".into())).as_deref(),
+            Some("s.tok")
+        );
+        assert_eq!(
+            env_token(&p, t(), Some("https://vault.b.example".into())),
+            None
+        );
+        assert_eq!(env_token(&p, Some(String::new()), None), None);
+    }
+
+    #[test]
+    fn token_helper_from_vault_config() {
+        assert_eq!(
+            parse_token_helper(
+                "# comment\ntoken_helper = \"/opt/homebrew/bin/vault-token-helper\"\n"
+            )
+            .as_deref(),
+            Some("/opt/homebrew/bin/vault-token-helper")
+        );
+        assert_eq!(
+            parse_token_helper("{\n  \"token_helper\": \"/usr/bin/h\"\n}").as_deref(),
+            Some("/usr/bin/h")
+        );
+        assert_eq!(parse_token_helper("# token_helper = \"/x\""), None);
+        assert_eq!(parse_token_helper("token_helper_x = \"/x\""), None);
+        assert_eq!(parse_token_helper(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn helper_gets_the_profile_address() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vlt-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("helper");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n[ \"$1\" = get ] || exit 1\n[ \"$VAULT_ADDR\" = https://vault.b.example ] || exit 1\necho \"  s.b-token\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let got_b = run_helper(&script, &profile("https://vault.b.example"));
+        let got_a = run_helper(&script, &profile("https://vault.a.example"));
+        let missing = run_helper(&dir.join("nope"), &profile("https://vault.b.example"));
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(got_b.as_deref(), Some("s.b-token"));
+        assert_eq!(got_a, None);
+        assert_eq!(missing, None);
+    }
+
+    #[test]
+    fn unknown_keys_are_rejected() {
+        assert!(toml::from_str::<FileConfig>("refresh = 3").is_err());
+    }
+}

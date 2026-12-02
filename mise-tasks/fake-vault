@@ -1,0 +1,69 @@
+#!/usr/bin/env bash
+#MISE description="Run vlt against a throwaway local Vault dev server, away from real data."
+# Starts `vault server -dev` (in memory, gone when it stops), seeds ~490 deeply nested
+# KV v2 secrets with scripts/seed-dev.sh, and runs vlt with two profiles:
+#   dev         root token: sees everything
+#   restricted  can only list secrets/apps/prod/ (exercises the ACL crawl
+#               and "no list permission" directories); switch with ^P
+# Config, index cache and log go to a temporary directory that is removed on exit.
+#
+#   mise run fake-vault                    # the TUI, `dev` profile
+#   mise run fake-vault -- -p restricted   # start on the restricted profile
+#   mise run fake-vault -- --print-index   # any vlt arguments
+
+set -Eeuo pipefail
+
+cd "${MISE_PROJECT_ROOT:-$(dirname "$0")/..}"
+
+port="${VLT_FAKE_PORT:-18200}"
+addr="http://127.0.0.1:$port"
+dir="$(mktemp -d "${TMPDIR:-/tmp}/vlt-fake.XXXXXX")"
+trap 'kill "${server:-}" 2>/dev/null || true; rm -rf "$dir"' EXIT
+
+# Run with a pinned Vault on PATH, so the dev server behaves the same everywhere.
+with_vault() { mise x vault@2.2.1 -- "$@"; }
+
+if (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+  echo "port $port is already in use; set VLT_FAKE_PORT to another port" >&2
+  exit 1
+fi
+
+mise x vault@2.2.1 -- vault server -dev -dev-root-token-id=root -dev-listen-address="127.0.0.1:$port" \
+  > "$dir/vault.log" 2>&1 &
+server=$!
+
+export VAULT_ADDR="$addr" VAULT_TOKEN=root
+for _ in $(seq 100); do
+  if with_vault vault status > /dev/null 2>&1; then break; fi
+  if ! kill -0 "$server" 2>/dev/null; then
+    echo "vault dev server failed to start:" >&2
+    cat "$dir/vault.log" >&2
+    exit 1
+  fi
+  sleep 0.1
+done
+
+printf 'seeding %s… ' "$addr" >&2
+with_vault scripts/seed-dev.sh > "$dir/seed.out"
+head -1 "$dir/seed.out" >&2
+printf 'root' > "$dir/root.token"
+tail -1 "$dir/seed.out" > "$dir/restricted.token"
+chmod 600 "$dir"/*.token
+
+cat > "$dir/config.toml" <<EOF
+default_profile = "dev"
+
+[[profile]]
+name = "dev"
+addr = "$addr"
+token_file = "$dir/root.token"
+
+[[profile]]
+name = "restricted"
+addr = "$addr"
+token_file = "$dir/restricted.token"
+EOF
+
+cargo build --quiet
+env -u VAULT_TOKEN VLT_CACHE_DIR="$dir/cache" \
+  ./target/debug/vlt --config "$dir/config.toml" "$@"

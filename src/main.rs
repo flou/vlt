@@ -1,0 +1,307 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use clap::Parser;
+use crossterm::event::{
+    DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyEventKind,
+};
+use crossterm::terminal::{BeginSynchronizedUpdate, EndSynchronizedUpdate};
+use crossterm::{execute, queue};
+use futures::StreamExt;
+use ratatui::DefaultTerminal;
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use vlt::app::{Action, App, Effect, Viewport};
+use vlt::clipboard::Clipboard;
+use vlt::config::Config;
+use vlt::index::crawler;
+use vlt::logging::{self, LogHandle};
+use vlt::vault::RequestStats;
+use vlt::worker::{self, AppEvent, Command};
+use vlt::{cache, ui};
+
+/// Fast, read-only TUI for HashiCorp Vault KV v2.
+#[derive(Parser)]
+#[command(version)]
+struct Cli {
+    /// Profile name from the config file.
+    #[arg(short, long)]
+    profile: Option<String>,
+    /// Vault address, overriding profiles and VAULT_ADDR.
+    #[arg(long)]
+    addr: Option<String>,
+    /// Config file (default: ~/.config/vlt/config.toml).
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Confine the session to this `mount/dir` subtree: only it is crawled,
+    /// searched, browsed and read. Repeat for several subtrees.
+    #[arg(long, value_name = "MOUNT/DIR")]
+    path: Vec<String>,
+    /// Crawl, print every indexed path to stdout and exit (timing on stderr).
+    #[arg(long)]
+    print_index: bool,
+    /// Ignore the on-disk index cache at startup.
+    #[arg(long)]
+    no_cache: bool,
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let cli = Cli::parse();
+    let log = logging::init(cache::default_dir().as_deref());
+    let mut config = Config::load(
+        cli.config.as_deref(),
+        cli.profile.as_deref(),
+        cli.addr.as_deref(),
+    )?;
+    config.confine(&cli.path)?;
+    if cli.print_index {
+        return print_index(&config).await;
+    }
+    let mut terminal = ratatui::init();
+    // Bracketed paste: a paste arrives whole, so it can't trigger single-key commands.
+    let _ = crossterm::execute!(std::io::stdout(), EnableBracketedPaste);
+    let result = run(&mut terminal, config, cli.no_cache, &log).await;
+    let _ = crossterm::execute!(std::io::stdout(), DisableBracketedPaste);
+    ratatui::restore();
+    result
+}
+
+async fn print_index(config: &Config) -> anyhow::Result<()> {
+    let profile = config.profile();
+    let client = Arc::new(worker::build_client(profile)?);
+    let started = Instant::now();
+    let plan = match &profile.roots {
+        Some(roots) => crawler::plan_from_roots(roots),
+        None => crawler::discover(&client)
+            .await
+            .context("discovering mounts")?,
+    };
+    eprintln!(
+        "crawling {} seed(s) in {} mount(s)…",
+        plan.seeds.len(),
+        plan.mounts.len()
+    );
+    let index = crawler::crawl(Arc::clone(&client), plan, config.concurrency(), |_| {}).await?;
+    for entry in &index.entries {
+        println!("{}", entry.full_path());
+    }
+    for dir in &index.unlisted {
+        eprintln!("not listable: {}", dir.full_path());
+    }
+    eprintln!(
+        "{} secrets, {} unlisted dirs, {} requests in {:.2?}",
+        index.entries.len(),
+        index.unlisted.len(),
+        client.request_count(),
+        started.elapsed()
+    );
+    Ok(())
+}
+
+struct Runtime<'a> {
+    config: Config,
+    commands: UnboundedSender<Command>,
+    events: UnboundedReceiver<AppEvent>,
+    /// This profile's request counters, shown in the log panel.
+    stats: Arc<RequestStats>,
+    log: &'a LogHandle,
+    clipboard: Clipboard,
+    cache_dir: Option<PathBuf>,
+    use_cache: bool,
+}
+
+type Worker = (
+    UnboundedSender<Command>,
+    UnboundedReceiver<AppEvent>,
+    Arc<RequestStats>,
+);
+
+impl Runtime<'_> {
+    fn start_worker(config: &Config) -> Worker {
+        let (tx, rx) = unbounded_channel();
+        let stats = Arc::<RequestStats>::default();
+        let profile = config.profile();
+        tracing::info!(
+            "vlt {} · profile {} at {}",
+            env!("CARGO_PKG_VERSION"),
+            profile.name,
+            profile.addr
+        );
+        let commands = worker::spawn(
+            profile.clone(),
+            config.concurrency(),
+            Arc::clone(&stats),
+            tx,
+        );
+        (commands, rx, stats)
+    }
+
+    fn new_app(&self) -> (App, Vec<Effect>) {
+        let profile = self.config.profile();
+        let cached = self
+            .cache_dir
+            .as_deref()
+            .filter(|_| self.use_cache)
+            .and_then(|dir| cache::load(dir, &profile.cache_name(), &profile.addr));
+        match &cached {
+            Some(index) => tracing::info!(
+                "index cache: {} secrets, shown until the crawl finishes",
+                index.entries.len()
+            ),
+            None if self.use_cache => tracing::info!("index cache: none for this profile"),
+            None => tracing::info!("index cache: ignored (--no-cache)"),
+        }
+        let (mut app, effects) = App::new(
+            self.config
+                .profiles
+                .iter()
+                .map(|p| p.name.clone())
+                .collect(),
+            self.config.active,
+            profile.addr.clone(),
+            self.config.refresh(),
+            cached,
+        );
+        app.keymap = self.config.keymap.clone();
+        app.namespace = profile.namespace.clone();
+        app.accent = profile.color;
+        if let Some(scope) = &profile.scope {
+            tracing::info!("confined to --path {}", scope.label());
+            app.set_scope(scope.clone());
+        }
+        app.log = self.log.buffer.clone();
+        app.log_path = self.log.path.clone();
+        app.requests = Arc::clone(&self.stats);
+        (app, effects)
+    }
+
+    fn apply(&mut self, app: &mut App, effects: Vec<Effect>) {
+        let mut queue = VecDeque::from(effects);
+        while let Some(effect) = queue.pop_front() {
+            match effect {
+                Effect::Send(cmd) => {
+                    let _ = self.commands.send(cmd);
+                }
+                Effect::Copy {
+                    value,
+                    what,
+                    sensitive,
+                } => match self.clipboard.copy(value, sensitive) {
+                    Ok(()) if sensitive && !self.clipboard.clear_after().is_zero() => app.flash(
+                        format!(
+                            "Copied {what}, clipboard clears in {}s",
+                            self.clipboard.clear_after().as_secs()
+                        ),
+                        false,
+                    ),
+                    Ok(()) => app.flash(format!("Copied {what}"), false),
+                    Err(e) => app.flash(format!("Clipboard error: {e}"), true),
+                },
+                Effect::SaveCache => {
+                    let profile = self.config.profile();
+                    if let Some(dir) = &self.cache_dir
+                        && let Err(e) =
+                            cache::save(dir, &profile.cache_name(), &profile.addr, &app.index)
+                    {
+                        tracing::warn!("saving index cache: {e}");
+                    }
+                }
+                Effect::OpenUrl(url) => match open_url(&url) {
+                    Ok(()) => app.flash("Opened in the browser", false),
+                    Err(e) => app.flash(format!("Could not open the browser: {e}"), true),
+                },
+                Effect::SwitchProfile(i) => {
+                    self.config.active = i;
+                    // The new profile's delay applies to later copies; one already on
+                    // the clipboard clears on its own schedule.
+                    self.clipboard
+                        .set_clear_after(self.config.clipboard_clear());
+                    (self.commands, self.events, self.stats) = Self::start_worker(&self.config);
+                    let (new_app, effects) = self.new_app();
+                    *app = new_app;
+                    app.flash(format!("Switched to {}", app.profile_name()), false);
+                    queue.extend(effects);
+                }
+            }
+        }
+    }
+}
+
+/// Hands `url` to the desktop's opener, detached from the terminal.
+fn open_url(url: &str) -> std::io::Result<()> {
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
+/// Draws one frame inside a synchronized update (DEC mode 2026), so the terminal shows
+/// it whole instead of half-painted. Terminals without the mode ignore the sequences.
+fn draw(terminal: &mut DefaultTerminal, app: &App) -> std::io::Result<Viewport> {
+    let mut viewport = app.viewport;
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    let drawn = terminal.draw(|f| viewport = ui::draw(f, app)).map(drop);
+    // End the update even if drawing failed: a terminal left inside one stops showing
+    // output until it times out.
+    execute!(terminal.backend_mut(), EndSynchronizedUpdate)?;
+    drawn?;
+    Ok(viewport)
+}
+
+async fn run(
+    terminal: &mut DefaultTerminal,
+    config: Config,
+    no_cache: bool,
+    log: &LogHandle,
+) -> anyhow::Result<()> {
+    let (commands, events, stats) = Runtime::start_worker(&config);
+    let clipboard = Clipboard::new(config.clipboard_clear());
+    let mut rt = Runtime {
+        config,
+        commands,
+        events,
+        stats,
+        log,
+        clipboard,
+        cache_dir: cache::default_dir(),
+        use_cache: !no_cache,
+    };
+    let (mut app, effects) = rt.new_app();
+    rt.apply(&mut app, effects);
+
+    let mut input = EventStream::new();
+    // Frequent enough for the preview's hover delay; ticks that change nothing are cheap.
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    while !app.should_quit {
+        app.viewport = draw(terminal, &app)?;
+        let action = tokio::select! {
+            maybe = input.next() => match maybe {
+                Some(Ok(Event::Key(key))) if key.kind != KeyEventKind::Release => Action::Key(key),
+                Some(Ok(Event::Paste(text))) => Action::Paste(text),
+                Some(Ok(_)) => continue, // resize & co: just redraw
+                Some(Err(e)) => return Err(e.into()),
+                None => break,
+            },
+            Some(event) = rt.events.recv() => Action::Event(event),
+            _ = tick.tick() => Action::Tick,
+        };
+        let effects = app.update(action);
+        rt.apply(&mut app, effects);
+    }
+    rt.clipboard.clear_pending();
+    Ok(())
+}

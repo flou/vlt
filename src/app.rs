@@ -1,0 +1,1990 @@
+//! Application state machine. `update` is pure with respect to I/O: it
+//! returns [`Effect`]s that the runtime executes (send to worker, copy, save).
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use secrecy::{ExposeSecret, SecretString};
+
+use crate::index::crawler::Progress;
+use crate::index::{Index, Node, NodeKind, Scope, SecretEntry};
+use crate::keymap::{Action as KeyAction, Context, Key, Keymap};
+use crate::logging::LogBuffer;
+use crate::search::{Hit, Searcher};
+use crate::share::{self, Format};
+use crate::target::{self, Target};
+use crate::vault::{RequestStats, SecretData, SecretMeta, TokenInfo, VaultError};
+use crate::worker::{AppEvent, Command};
+
+const FLASH_FOR: Duration = Duration::from_secs(4);
+/// How long the cursor rests on a secret before the preview fetches its metadata, so
+/// scrolling through a list sends nothing.
+pub const PREVIEW_DELAY: Duration = Duration::from_millis(300);
+/// Rows of context kept visible around the cursor while scrolling a list (as in tkt).
+pub const SCROLL_MARGIN: usize = 2;
+
+#[derive(Debug)]
+pub enum Action {
+    Key(KeyEvent),
+    /// Bracketed paste: the whole text at once.
+    Paste(String),
+    Event(AppEvent),
+    Tick,
+}
+
+#[derive(Debug)]
+pub enum Effect {
+    Send(Command),
+    Copy {
+        value: SecretString,
+        what: String,
+        sensitive: bool,
+    },
+    SaveCache,
+    SwitchProfile(usize),
+    /// Open a URL in the default browser.
+    OpenUrl(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Search,
+    Browse,
+    Detail,
+}
+
+/// Where keys go in search mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    /// Printable keys edit the query.
+    Query,
+    /// Keys are commands on the results (`[keys.list]`).
+    Results,
+}
+
+/// Measurements only the renderer knows, read by the next key press: how far a page
+/// goes, and how far the help scrolls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Viewport {
+    /// Rows of the search results or the directory listing.
+    pub list_height: usize,
+    /// Rows of the field table of an open secret.
+    pub detail_height: usize,
+    /// Rows of the palette's list.
+    pub picker_height: usize,
+    /// Rows of the help popup's body, and the lines it has.
+    pub help_height: usize,
+    pub help_lines: usize,
+    /// Rows of the log panel's body, and the lines it has.
+    pub log_height: usize,
+    pub log_lines: usize,
+}
+
+impl Default for Viewport {
+    fn default() -> Self {
+        Self {
+            list_height: 10,
+            detail_height: 10,
+            picker_height: 10,
+            help_height: 10,
+            help_lines: 0,
+            log_height: 10,
+            log_lines: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TokenState {
+    Checking,
+    Valid {
+        name: String,
+        expires_at: Option<Instant>,
+    },
+    Invalid(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrawlState {
+    Idle,
+    Running(Progress),
+}
+
+/// The log panel's scroll position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogPanel {
+    pub scroll: usize,
+    /// Stay on the newest line as lines arrive.
+    pub follow: bool,
+}
+
+/// How the last finished crawl went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CrawlSummary {
+    pub took: Duration,
+    pub dirs: usize,
+    pub ok: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Flash {
+    pub text: String,
+    pub error: bool,
+    pub at: Instant,
+}
+
+#[derive(Debug, Default)]
+pub struct Browse {
+    pub mount: Option<String>,
+    /// `""` or ending with `/`.
+    pub dir: String,
+    pub nodes: Vec<Node>,
+    pub state: Cursor,
+}
+
+#[derive(Debug)]
+pub enum DetailState {
+    Loading,
+    Loaded(SecretData),
+    Failed(VaultError),
+}
+
+#[derive(Debug)]
+pub struct Detail {
+    pub entry: SecretEntry,
+    pub generation: u64,
+    pub state: DetailState,
+    pub table: Cursor,
+    pub revealed: BTreeSet<usize>,
+    /// Opened from a pasted path the index does not have: added if the read works.
+    pub unindexed: bool,
+    /// Shown as a JSON or YAML document instead of the field table.
+    pub view: Option<Format>,
+    /// Lines the document is scrolled by.
+    pub doc_scroll: usize,
+}
+
+impl Detail {
+    /// The secret as the document of its view; unrevealed values are masked unless
+    /// `everything`.
+    pub fn document(&self, everything: bool) -> Option<SecretString> {
+        let (DetailState::Loaded(data), Some(format)) = (&self.state, self.view) else {
+            return None;
+        };
+        Some(share::document(&data.fields, format, |i| {
+            everything || self.revealed.contains(&i)
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaletteCmd {
+    Open,
+    BrowseHere,
+    CopyPath,
+    Refresh,
+    Go,
+    /// Anything a key does, run from the palette.
+    Key(KeyAction),
+    SwitchProfile(usize),
+    Help,
+    Quit,
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub label: String,
+    pub cmd: PaletteCmd,
+}
+
+#[derive(Debug, Default)]
+pub struct Palette {
+    pub query: String,
+    pub items: Vec<PaletteItem>,
+    /// Indices into `items` matching `query`, best first.
+    pub filtered: Vec<usize>,
+    pub state: Cursor,
+}
+
+pub struct App {
+    pub profiles: Vec<String>,
+    pub active_profile: usize,
+    pub addr: String,
+    /// The profile's Vault namespace, for UI URLs and commands.
+    pub namespace: Option<String>,
+    /// The profile's accent colour, in place of Vault's yellow.
+    pub accent: Option<ratatui::style::Color>,
+    /// Set by `--path`: nothing outside it is opened or browsed.
+    pub scope: Option<Scope>,
+    pub refresh_every: Duration,
+
+    pub index: Index,
+    /// Full paths, parallel to `index.entries`; the search haystack.
+    pub paths: Vec<String>,
+    searcher: Searcher,
+    pub query: String,
+    pub hits: Vec<Hit>,
+    pub search_state: Cursor,
+    /// Whether keys edit the query or act on the results (search mode only).
+    pub focus: Focus,
+
+    pub browse: Browse,
+    pub detail: Option<Detail>,
+    pub mode: Mode,
+    return_mode: Mode,
+    pub palette: Option<Palette>,
+    /// Whether the results and the browser show the preview pane.
+    pub preview: bool,
+    /// Metadata fetched for the preview, by secret.
+    pub metadata: HashMap<SecretEntry, Result<SecretMeta, VaultError>>,
+    meta_pending: HashSet<SecretEntry>,
+    /// The secret under the cursor and when its metadata is due.
+    hover: Option<(SecretEntry, Instant)>,
+    /// The `:` prompt's text, while it is open.
+    pub prompt: Option<String>,
+    /// The help popup, scrolled by this many lines.
+    pub help: Option<usize>,
+    /// The log panel, while it is open.
+    pub log_panel: Option<LogPanel>,
+    /// Recent log lines, filled by the logging layer; the panel reads them.
+    pub log: LogBuffer,
+    pub log_path: Option<PathBuf>,
+    /// Requests sent to Vault, counted by the client; the panel reads them.
+    pub requests: Arc<RequestStats>,
+    pub keymap: Keymap,
+    /// What the last frame measured, for paging and scrolling.
+    pub viewport: Viewport,
+
+    pub token: TokenState,
+    pub crawl: CrawlState,
+    pub crawl_error: Option<String>,
+    pub last_crawl_summary: Option<CrawlSummary>,
+    last_crawl: Option<Instant>,
+    pub flash: Option<Flash>,
+    generation: u64,
+    pub should_quit: bool,
+}
+
+impl App {
+    pub fn new(
+        profiles: Vec<String>,
+        active_profile: usize,
+        addr: String,
+        refresh_every: Duration,
+        cached: Option<Index>,
+    ) -> (Self, Vec<Effect>) {
+        let mut app = Self {
+            profiles,
+            active_profile,
+            addr,
+            namespace: None,
+            accent: None,
+            scope: None,
+            refresh_every,
+            index: Index::default(),
+            paths: Vec::new(),
+            searcher: Searcher::default(),
+            query: String::new(),
+            hits: Vec::new(),
+            search_state: Cursor::default(),
+            focus: Focus::Query,
+            browse: Browse::default(),
+            detail: None,
+            mode: Mode::Search,
+            return_mode: Mode::Search,
+            palette: None,
+            preview: false,
+            metadata: HashMap::new(),
+            meta_pending: HashSet::new(),
+            hover: None,
+            prompt: None,
+            help: None,
+            log_panel: None,
+            log: LogBuffer::default(),
+            log_path: None,
+            requests: Arc::default(),
+            keymap: Keymap::default(),
+            viewport: Viewport::default(),
+            token: TokenState::Checking,
+            crawl: CrawlState::Idle,
+            crawl_error: None,
+            last_crawl_summary: None,
+            last_crawl: None,
+            flash: None,
+            generation: 0,
+            should_quit: false,
+        };
+        app.install_index(cached.unwrap_or_default());
+        let mut effects = vec![Effect::Send(Command::CheckToken)];
+        effects.extend(app.start_crawl(false));
+        (app, effects)
+    }
+
+    /// Confines the session to `scope`; the browser starts at its first root.
+    pub fn set_scope(&mut self, scope: Scope) {
+        let root = &scope.roots()[0];
+        self.browse.mount = Some(root.mount.clone());
+        self.browse.dir = root.dir.clone();
+        self.refresh_browse(None);
+        self.scope = Some(scope);
+    }
+
+    /// Whether `path` in `mount` may be opened; flashes why not.
+    fn allowed(&mut self, mount: &str, path: &str) -> bool {
+        match &self.scope {
+            Some(scope) if !scope.contains(mount, path) => {
+                let label = scope.label();
+                self.flash(format!("Outside --path {label}"), true);
+                false
+            }
+            _ => true,
+        }
+    }
+
+    // ---------------------------------------------------------------- queries
+
+    pub fn profile_name(&self) -> &str {
+        &self.profiles[self.active_profile]
+    }
+
+    pub fn is_stale(&self) -> bool {
+        self.index
+            .indexed_at
+            .and_then(|t| SystemTime::now().duration_since(t).ok())
+            .is_none_or(|age| age > self.refresh_every)
+    }
+
+    fn selected_hit_entry(&self) -> Option<&SecretEntry> {
+        let hit = self.hits.get(self.search_state.selected()?)?;
+        self.index.entries.get(hit.idx)
+    }
+
+    fn selected_node(&self) -> Option<&Node> {
+        self.browse.nodes.get(self.browse.state.selected()?)
+    }
+
+    /// The secret the current view points at, if any.
+    pub fn current_entry(&self) -> Option<SecretEntry> {
+        match self.mode {
+            Mode::Search => self.selected_hit_entry().cloned(),
+            Mode::Browse => {
+                let node = self
+                    .selected_node()
+                    .filter(|n| n.kind == NodeKind::Secret)?;
+                Some(SecretEntry {
+                    mount: self.browse.mount.clone()?,
+                    path: format!("{}{}", self.browse.dir, node.name),
+                })
+            }
+            Mode::Detail => self.detail.as_ref().map(|d| d.entry.clone()),
+        }
+    }
+
+    /// Path of whatever is selected (secret or directory), for copying.
+    fn current_path(&self) -> Option<String> {
+        if let Some(entry) = self.current_entry() {
+            return Some(entry.full_path());
+        }
+        let node = self.selected_node().filter(|_| self.mode == Mode::Browse)?;
+        Some(match &self.browse.mount {
+            None => format!("{}/", node.name),
+            Some(m) => format!("{m}/{}{}/", self.browse.dir, node.name),
+        })
+    }
+
+    // ---------------------------------------------------------------- update
+
+    pub fn update(&mut self, action: Action) -> Vec<Effect> {
+        match action {
+            Action::Tick => self.on_tick(),
+            Action::Event(event) => self.on_event(event),
+            Action::Key(key) => self.on_key(key),
+            Action::Paste(text) => self.on_paste(&text),
+        }
+    }
+
+    pub fn flash(&mut self, text: impl Into<String>, error: bool) {
+        self.flash = Some(Flash {
+            text: text.into(),
+            error,
+            at: Instant::now(),
+        });
+    }
+
+    fn on_tick(&mut self) -> Vec<Effect> {
+        if self
+            .flash
+            .as_ref()
+            .is_some_and(|f| f.at.elapsed() > FLASH_FOR)
+        {
+            self.flash = None;
+        }
+        let mut effects = self.preview_fetch(Instant::now());
+        let due = self
+            .last_crawl
+            .is_none_or(|t| t.elapsed() >= self.refresh_every);
+        if due && self.crawl == CrawlState::Idle && matches!(self.token, TokenState::Valid { .. }) {
+            effects.extend(self.start_crawl(false));
+        }
+        effects
+    }
+
+    /// The secret the preview shows, when it is visible.
+    pub fn preview_entry(&self) -> Option<SecretEntry> {
+        let listing = matches!(self.mode, Mode::Search | Mode::Browse);
+        self.current_entry().filter(|_| self.preview && listing)
+    }
+
+    /// Fetch the previewed secret's metadata once the cursor has rested on it.
+    fn preview_fetch(&mut self, now: Instant) -> Vec<Effect> {
+        let Some(entry) = self.preview_entry() else {
+            self.hover = None;
+            return Vec::new();
+        };
+        if self.metadata.contains_key(&entry) || self.meta_pending.contains(&entry) {
+            return Vec::new();
+        }
+        match &self.hover {
+            Some((hovered, due)) if *hovered == entry => {
+                if now < *due {
+                    return Vec::new();
+                }
+            }
+            _ => {
+                self.hover = Some((entry, now + PREVIEW_DELAY));
+                return Vec::new();
+            }
+        }
+        self.hover = None;
+        self.meta_pending.insert(entry.clone());
+        vec![Effect::Send(Command::ReadMetadata(entry))]
+    }
+
+    fn start_crawl(&mut self, manual: bool) -> Vec<Effect> {
+        if let CrawlState::Running(_) = self.crawl {
+            if manual {
+                self.flash("Already indexing…", false);
+            }
+            return Vec::new();
+        }
+        self.crawl = CrawlState::Running(Progress::default());
+        self.last_crawl = Some(Instant::now());
+        let mut effects = Vec::new();
+        if manual {
+            self.metadata.clear();
+            effects.push(Effect::Send(Command::ReloadToken));
+            effects.push(Effect::Send(Command::CheckToken));
+        }
+        effects.push(Effect::Send(Command::Crawl));
+        effects
+    }
+
+    fn on_event(&mut self, event: AppEvent) -> Vec<Effect> {
+        match event {
+            AppEvent::Token(Ok(TokenInfo { display_name, ttl })) => {
+                self.token = TokenState::Valid {
+                    name: display_name,
+                    expires_at: ttl.map(|t| Instant::now() + t),
+                };
+            }
+            AppEvent::Token(Err(e)) => self.token = TokenState::Invalid(e.to_string()),
+            AppEvent::CrawlProgress(p) => {
+                if let CrawlState::Running(_) = self.crawl {
+                    self.crawl = CrawlState::Running(p);
+                }
+            }
+            AppEvent::CrawlDone(Ok(index)) => {
+                self.finish_crawl(true);
+                self.crawl_error = None;
+                self.replace_index(index);
+                return vec![Effect::SaveCache];
+            }
+            AppEvent::CrawlDone(Err(e)) => {
+                self.finish_crawl(false);
+                if e == VaultError::Unauthenticated {
+                    self.token = TokenState::Invalid(e.to_string());
+                }
+                self.flash(format!("Indexing failed: {e}"), true);
+                self.crawl_error = Some(e.to_string());
+            }
+            AppEvent::Secret {
+                generation,
+                entry,
+                result,
+            } => return self.on_secret(generation, entry, result),
+            AppEvent::Metadata { entry, result } => {
+                self.meta_pending.remove(&entry);
+                if result == Err(VaultError::Unauthenticated) {
+                    self.token = TokenState::Invalid(VaultError::Unauthenticated.to_string());
+                }
+                self.metadata.insert(entry, result);
+            }
+        }
+        Vec::new()
+    }
+
+    fn finish_crawl(&mut self, ok: bool) {
+        if let (CrawlState::Running(p), Some(started)) = (self.crawl, self.last_crawl) {
+            self.last_crawl_summary = Some(CrawlSummary {
+                took: started.elapsed(),
+                dirs: p.dirs,
+                ok,
+            });
+        }
+        self.crawl = CrawlState::Idle;
+    }
+
+    fn on_secret(
+        &mut self,
+        generation: u64,
+        entry: SecretEntry,
+        result: Result<SecretData, VaultError>,
+    ) -> Vec<Effect> {
+        let Some(detail) = self.detail.as_mut().filter(|d| d.generation == generation) else {
+            return Vec::new(); // stale response for a view we already left
+        };
+        match result {
+            Ok(data) => {
+                detail.table.select((!data.fields.is_empty()).then_some(0));
+                detail.state = DetailState::Loaded(data);
+                if std::mem::take(&mut detail.unindexed) && self.index.insert(entry) {
+                    self.reindex_paths();
+                    self.flash("This secret was not indexed yet: added", false);
+                    return vec![Effect::SaveCache];
+                }
+                Vec::new()
+            }
+            Err(VaultError::NotFound) => {
+                detail.state = DetailState::Failed(VaultError::NotFound);
+                if self.index.remove(&entry) {
+                    self.reindex_paths();
+                    self.flash("Secret no longer exists; removed from the index", true);
+                    return vec![Effect::SaveCache];
+                }
+                Vec::new()
+            }
+            Err(e) => {
+                if e == VaultError::Unauthenticated {
+                    self.token = TokenState::Invalid(e.to_string());
+                }
+                detail.state = DetailState::Failed(e);
+                Vec::new()
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- index
+
+    fn install_index(&mut self, index: Index) {
+        self.index = index;
+        self.reindex_paths();
+    }
+
+    /// Swap in a fresh index, keeping the user's place and reporting changes.
+    fn replace_index(&mut self, index: Index) {
+        let had_index = self.index.indexed_at.is_some();
+        let old: HashSet<&SecretEntry> = self.index.entries.iter().collect();
+        let new: HashSet<&SecretEntry> = index.entries.iter().collect();
+        let added = new.difference(&old).count();
+        let removed = old.difference(&new).count();
+        if had_index && (added > 0 || removed > 0) {
+            self.flash(format!("Index updated: +{added} −{removed}"), false);
+        }
+        self.install_index(index);
+    }
+
+    fn reindex_paths(&mut self) {
+        self.paths = self.index.full_paths();
+        self.run_search(true);
+        let keep = self.selected_node().map(|n| n.name.clone());
+        self.refresh_browse(keep.as_deref());
+    }
+
+    fn run_search(&mut self, keep_selection: bool) {
+        let previous = keep_selection
+            .then(|| self.selected_hit_entry().map(SecretEntry::full_path))
+            .flatten();
+        self.hits = self.searcher.search(&self.query, &self.paths);
+        let pos = previous
+            .and_then(|p| self.hits.iter().position(|h| self.paths[h.idx] == p))
+            .unwrap_or(0);
+        self.search_state
+            .select((!self.hits.is_empty()).then_some(pos));
+    }
+
+    fn refresh_browse(&mut self, select: Option<&str>) {
+        self.browse.nodes = self
+            .index
+            .children(self.browse.mount.as_deref(), &self.browse.dir);
+        let pos = select.and_then(|name| self.browse.nodes.iter().position(|n| n.name == name));
+        let pos = pos.unwrap_or_else(|| self.browse.state.selected().unwrap_or(0));
+        let len = self.browse.nodes.len();
+        self.browse
+            .state
+            .select((len > 0).then(|| pos.min(len - 1)));
+    }
+
+    // ---------------------------------------------------------------- navigation
+
+    fn open_entry(&mut self, entry: SecretEntry) -> Vec<Effect> {
+        self.generation += 1;
+        if self.mode != Mode::Detail {
+            self.return_mode = self.mode;
+        }
+        self.detail = Some(Detail {
+            entry: entry.clone(),
+            generation: self.generation,
+            state: DetailState::Loading,
+            table: Cursor::default(),
+            revealed: BTreeSet::new(),
+            unindexed: false,
+            view: None,
+            doc_scroll: 0,
+        });
+        self.mode = Mode::Detail;
+        vec![Effect::Send(Command::ReadSecret {
+            generation: self.generation,
+            entry,
+        })]
+    }
+
+    fn close_detail(&mut self) {
+        self.detail = None; // drops (and zeroizes) the secret values
+        self.mode = self.return_mode;
+    }
+
+    fn browse_to(&mut self, entry: &SecretEntry) {
+        self.browse.mount = Some(entry.mount.clone());
+        self.browse.dir = entry.parent_dir().to_owned();
+        self.mode = Mode::Browse;
+        self.refresh_browse(Some(entry.name()));
+    }
+
+    fn browse_open(&mut self) -> Vec<Effect> {
+        let Some(node) = self.selected_node().cloned() else {
+            return Vec::new();
+        };
+        match node.kind {
+            NodeKind::Dir => {
+                match &self.browse.mount {
+                    None => self.browse.mount = Some(node.name),
+                    Some(_) => self.browse.dir = format!("{}{}/", self.browse.dir, node.name),
+                }
+                self.browse.state.select(Some(0));
+                self.refresh_browse(None);
+                Vec::new()
+            }
+            NodeKind::Unlisted => {
+                self.flash("No list permission on this directory", true);
+                Vec::new()
+            }
+            NodeKind::Secret => self
+                .current_entry()
+                .map(|e| self.open_entry(e))
+                .unwrap_or_default(),
+        }
+    }
+
+    fn browse_up(&mut self) {
+        let Some(mount) = self.browse.mount.clone() else {
+            return;
+        };
+        if let Some(scope) = &self.scope
+            && scope.is_root(&mount, &self.browse.dir)
+        {
+            let label = scope.label();
+            self.flash(format!("Top of --path {label}"), false);
+            return;
+        }
+        let came_from = if self.browse.dir.is_empty() {
+            self.browse.mount = None;
+            mount
+        } else {
+            let trimmed = self.browse.dir.trim_end_matches('/');
+            let (parent, name) = trimmed
+                .rsplit_once('/')
+                .map_or(("", trimmed), |(p, n)| (p, n));
+            let name = name.to_owned();
+            self.browse.dir = if parent.is_empty() {
+                String::new()
+            } else {
+                format!("{parent}/")
+            };
+            name
+        };
+        self.refresh_browse(Some(&came_from));
+    }
+
+    /// What the view points at for copying or opening: a secret, else the selected
+    /// directory (or the mount list's selected mount).
+    fn current_target(&self) -> Option<Target> {
+        if let Some(entry) = self.current_entry() {
+            return Some(Target::Secret(entry));
+        }
+        let node = self.selected_node().filter(|_| self.mode == Mode::Browse)?;
+        Some(match &self.browse.mount {
+            None => Target::Dir {
+                mount: node.name.clone(),
+                dir: String::new(),
+            },
+            Some(m) => Target::Dir {
+                mount: m.clone(),
+                dir: format!("{}{}/", self.browse.dir, node.name),
+            },
+        })
+    }
+
+    fn copy_path(&mut self) -> Vec<Effect> {
+        match self.current_path() {
+            Some(path) => vec![Effect::Copy {
+                what: "path".into(),
+                value: SecretString::from(path),
+                sensitive: false,
+            }],
+            None => Vec::new(),
+        }
+    }
+
+    fn copy_field(&mut self) -> Vec<Effect> {
+        let Some(detail) = &self.detail else {
+            return Vec::new();
+        };
+        let DetailState::Loaded(data) = &detail.state else {
+            return Vec::new();
+        };
+        let Some((key, value)) = detail.table.selected().and_then(|i| data.fields.get(i)) else {
+            return Vec::new();
+        };
+        vec![Effect::Copy {
+            what: key.clone(),
+            value: SecretString::from(value.expose_secret().to_owned()),
+            sensitive: true,
+        }]
+    }
+
+    // ---------------------------------------------------------------- keys
+
+    fn on_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.should_quit = true;
+            return Vec::new();
+        }
+        if self.log_panel.is_some() {
+            self.on_log_key(key);
+            return Vec::new();
+        }
+        if self.help.is_some() {
+            self.on_help_key(key);
+            return Vec::new();
+        }
+        if self.prompt.is_some() {
+            return self.on_prompt_key(key);
+        }
+        if self.palette.is_some() {
+            return self.on_palette_key(key);
+        }
+        match self.mode {
+            Mode::Search if self.focus == Focus::Query => self.on_query_key(key),
+            Mode::Search | Mode::Browse => match self.keymap.action_for(Context::List, key) {
+                Some(action) => self.on_list_action(action),
+                None => Vec::new(),
+            },
+            Mode::Detail => match self.keymap.action_for(Context::Detail, key) {
+                Some(action) => self.on_detail_action(action),
+                None => Vec::new(),
+            },
+        }
+    }
+
+    /// Actions bound in [`Context::Global`], reachable from every screen.
+    fn on_global_action(&mut self, action: KeyAction) -> Vec<Effect> {
+        match action {
+            KeyAction::Quit => self.should_quit = true,
+            KeyAction::Help => self.help = Some(0),
+            KeyAction::Log => self.open_log(),
+            KeyAction::Palette => self.open_palette(),
+            KeyAction::Refresh => {
+                let mut effects = self.start_crawl(true);
+                if let Some(entry) = self
+                    .detail
+                    .as_ref()
+                    .filter(|_| self.mode == Mode::Detail)
+                    .map(|d| d.entry.clone())
+                {
+                    effects.extend(self.open_entry(entry));
+                }
+                return effects;
+            }
+            KeyAction::CopyPath => return self.copy_path(),
+            KeyAction::Go => self.prompt = Some(String::new()),
+            KeyAction::CopyCommand => {
+                if let Some(target) = self.current_target() {
+                    let cmd = share::command(&target, self.namespace.as_deref());
+                    return copy("command", cmd);
+                }
+            }
+            KeyAction::CopyUrl => {
+                if let Some(target) = self.current_target() {
+                    return copy(
+                        "URL",
+                        share::ui_url(&self.addr, &target, self.namespace.as_deref()),
+                    );
+                }
+            }
+            KeyAction::OpenBrowser => {
+                if let Some(target) = self.current_target() {
+                    let url = share::ui_url(&self.addr, &target, self.namespace.as_deref());
+                    return vec![Effect::OpenUrl(url)];
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// A paste goes into the text field that has the focus. Elsewhere it opens the `:`
+    /// prompt with the text, rather than running a command for every character.
+    fn on_paste(&mut self, text: &str) -> Vec<Effect> {
+        let text = text.replace(['\r', '\n'], " ");
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.push_str(&text);
+        } else if let Some(mut palette) = self.palette.take() {
+            palette.query.push_str(&text);
+            self.filter_palette(&mut palette);
+            self.palette = Some(palette);
+        } else if self.help.is_some() || self.log_panel.is_some() {
+            // The popups have nothing to paste into.
+        } else if self.mode == Mode::Search && self.focus == Focus::Query {
+            return self.edit_query(|q| q.push_str(&text));
+        } else {
+            self.prompt = Some(text.trim().to_owned());
+        }
+        Vec::new()
+    }
+
+    fn on_prompt_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return Vec::new();
+        };
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Esc => self.prompt = None,
+            KeyCode::Enter => {
+                let input = std::mem::take(prompt);
+                self.prompt = None;
+                return self.go(&input);
+            }
+            KeyCode::Char('u') if ctrl => prompt.clear(),
+            KeyCode::Char('w') if ctrl => {
+                let trimmed = prompt.trim_end();
+                let cut = trimmed.rfind([' ', '/']).map_or(0, |i| i + 1);
+                prompt.truncate(cut);
+            }
+            KeyCode::Char(c) if Key::from_event(key).is_text() => prompt.push(c),
+            KeyCode::Backspace => _ = prompt.pop(),
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Open whatever `input` points at, indexed or not.
+    fn go(&mut self, input: &str) -> Vec<Effect> {
+        match target::parse(input, &self.index) {
+            None if input.trim().is_empty() => Vec::new(),
+            None => {
+                self.flash(format!("Not a Vault path: {}", input.trim()), true);
+                Vec::new()
+            }
+            Some(Target::Secret(entry)) if !self.allowed(&entry.mount, &entry.path) => Vec::new(),
+            Some(Target::Dir { mount, dir }) if !self.allowed(&mount, &dir) => Vec::new(),
+            Some(Target::Secret(entry)) => {
+                let unindexed = self.index.entries.binary_search(&entry).is_err();
+                if self.mode == Mode::Search {
+                    self.focus = Focus::Results;
+                }
+                let effects = self.open_entry(entry);
+                if let Some(detail) = self.detail.as_mut() {
+                    detail.unindexed = unindexed;
+                }
+                effects
+            }
+            Some(Target::Dir { mount, dir }) => {
+                self.detail = None;
+                self.browse.mount = Some(mount);
+                self.browse.dir = dir;
+                self.mode = Mode::Browse;
+                self.browse.state.select(Some(0));
+                self.refresh_browse(None);
+                if self.browse.nodes.is_empty() {
+                    self.flash("Nothing indexed there (^R re-indexes)", true);
+                }
+                Vec::new()
+            }
+        }
+    }
+
+    /// The search query has the focus: printable keys edit it, and only bindings on
+    /// other keys (arrows, `enter`, `ctrl-…`) apply.
+    fn on_query_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        match key.code {
+            KeyCode::Char('u') if ctrl => return self.edit_query(|q| q.clear()),
+            KeyCode::Char('w') if ctrl => {
+                return self.edit_query(|q| {
+                    let trimmed = q.trim_end();
+                    let cut = trimmed.rfind([' ', '/']).map_or(0, |i| i + 1);
+                    q.truncate(cut);
+                });
+            }
+            KeyCode::Char(c) if Key::from_event(key).is_text() => {
+                return self.edit_query(|q| q.push(c));
+            }
+            KeyCode::Backspace => return self.edit_query(|q| _ = q.pop()),
+            KeyCode::Esc => {
+                self.focus = Focus::Results;
+                return Vec::new();
+            }
+            // No caret to move in the query: don't let them open or leave.
+            KeyCode::Left | KeyCode::Right => return Vec::new(),
+            _ => {}
+        }
+        match self.keymap.action_in_text(Context::List, key) {
+            Some(KeyAction::Parent | KeyAction::Back | KeyAction::Search) | None => Vec::new(),
+            Some(action) => self.on_list_action(action),
+        }
+    }
+
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) -> Vec<Effect> {
+        let mut query = std::mem::take(&mut self.query);
+        edit(&mut query);
+        self.query = query;
+        self.run_search(false);
+        Vec::new()
+    }
+
+    fn on_list_action(&mut self, action: KeyAction) -> Vec<Effect> {
+        let height = self.viewport.list_height;
+        let browsing = self.mode == Mode::Browse;
+        let (cursor, len) = if browsing {
+            (&mut self.browse.state, self.browse.nodes.len())
+        } else {
+            (&mut self.search_state, self.hits.len())
+        };
+        if cursor.movement(action, len, height) {
+            return Vec::new();
+        }
+        match (action, browsing) {
+            (KeyAction::Open, true) => return self.browse_open(),
+            (KeyAction::Open, false) => {
+                self.focus = Focus::Results;
+                return self
+                    .selected_hit_entry()
+                    .cloned()
+                    .map(|e| self.open_entry(e))
+                    .unwrap_or_default();
+            }
+            (KeyAction::Parent, true) => self.browse_up(),
+            (KeyAction::Parent, false) => {}
+            (KeyAction::Search, _) => {
+                self.mode = Mode::Search;
+                self.focus = Focus::Query;
+            }
+            (KeyAction::TogglePreview, _) => {
+                self.preview = !self.preview;
+                // Fetch at once for the secret under the cursor; later moves wait.
+                self.hover = self.current_entry().map(|e| (e, Instant::now()));
+                return self.preview_fetch(Instant::now());
+            }
+            (KeyAction::ToggleBrowse, true) | (KeyAction::Back, true) => self.mode = Mode::Search,
+            (KeyAction::ToggleBrowse, false) => match self.selected_hit_entry().cloned() {
+                Some(entry) => self.browse_to(&entry),
+                None => {
+                    self.mode = Mode::Browse;
+                    self.refresh_browse(None);
+                }
+            },
+            (KeyAction::Back, false) => {
+                if !self.query.is_empty() {
+                    return self.edit_query(String::clear);
+                }
+            }
+            (other, _) => return self.on_global_action(other),
+        }
+        Vec::new()
+    }
+
+    fn on_detail_action(&mut self, action: KeyAction) -> Vec<Effect> {
+        let height = self.viewport.detail_height;
+        let Some(detail) = self.detail.as_mut() else {
+            self.mode = self.return_mode;
+            return Vec::new();
+        };
+        let len = match &detail.state {
+            DetailState::Loaded(d) => d.fields.len(),
+            _ => 0,
+        };
+        if detail.view.is_some() {
+            let lines = detail
+                .document(false)
+                .map_or(0, |d| d.expose_secret().lines().count());
+            let page = height.max(1);
+            let max = lines.saturating_sub(page);
+            let scroll = &mut detail.doc_scroll;
+            *scroll = match action {
+                KeyAction::Up => scroll.saturating_sub(1),
+                KeyAction::Down => (*scroll + 1).min(max),
+                KeyAction::PageUp => scroll.saturating_sub(page),
+                KeyAction::PageDown => (*scroll + page).min(max),
+                KeyAction::Top => 0,
+                KeyAction::Bottom => max,
+                _ => *scroll,
+            };
+        } else if detail.table.movement(action, len, height) {
+            return Vec::new();
+        }
+        // Without rows to pick from, revealing one field means revealing them all.
+        let action = match action {
+            KeyAction::Reveal if detail.view.is_some() => KeyAction::RevealAll,
+            other => other,
+        };
+        match action {
+            KeyAction::Up
+            | KeyAction::Down
+            | KeyAction::PageUp
+            | KeyAction::PageDown
+            | KeyAction::Top
+            | KeyAction::Bottom => {}
+            KeyAction::ShowJson | KeyAction::ShowYaml => {
+                let format = if action == KeyAction::ShowJson {
+                    Format::Json
+                } else {
+                    Format::Yaml
+                };
+                detail.view = (detail.view != Some(format)).then_some(format);
+                detail.doc_scroll = 0;
+            }
+            KeyAction::CopyValue if detail.view.is_some() => {
+                let (Some(value), Some(format)) = (detail.document(true), detail.view) else {
+                    return Vec::new();
+                };
+                return vec![Effect::Copy {
+                    what: format!("the secret as {}", format.name()),
+                    value,
+                    sensitive: true,
+                }];
+            }
+            KeyAction::Back if detail.view.is_some() => detail.view = None,
+            KeyAction::Reveal => {
+                if let Some(i) = detail.table.selected().filter(|i| *i < len)
+                    && !detail.revealed.remove(&i)
+                {
+                    detail.revealed.insert(i);
+                }
+            }
+            KeyAction::RevealAll => {
+                if detail.revealed.len() == len {
+                    detail.revealed.clear();
+                } else {
+                    detail.revealed = (0..len).collect();
+                }
+            }
+            KeyAction::CopyValue => return self.copy_field(),
+            KeyAction::CopyEnv => {
+                let DetailState::Loaded(data) = &detail.state else {
+                    return Vec::new();
+                };
+                return vec![Effect::Copy {
+                    what: "every field as KEY=value".into(),
+                    value: share::env(&data.fields),
+                    sensitive: true,
+                }];
+            }
+            KeyAction::BrowseHere => {
+                let entry = detail.entry.clone();
+                self.detail = None;
+                self.browse_to(&entry);
+            }
+            KeyAction::Back => self.close_detail(),
+            other => return self.on_global_action(other),
+        }
+        Vec::new()
+    }
+
+    /// Movement scrolls the help; any other key closes it, and does nothing else.
+    fn on_help_key(&mut self, key: KeyEvent) {
+        let Some(scroll) = self.help.as_mut() else {
+            return;
+        };
+        let page = self.viewport.help_height.max(1);
+        let max = self.viewport.help_lines.saturating_sub(page);
+        *scroll = match self.keymap.action_for(Context::Picker, key) {
+            Some(KeyAction::Up) => scroll.saturating_sub(1),
+            Some(KeyAction::Down) => (*scroll + 1).min(max),
+            Some(KeyAction::PageUp) => scroll.saturating_sub(page),
+            Some(KeyAction::PageDown) => (*scroll + page).min(max),
+            Some(KeyAction::Top) => 0,
+            Some(KeyAction::Bottom) => max,
+            _ => {
+                self.help = None;
+                return;
+            }
+        };
+    }
+
+    fn open_log(&mut self) {
+        self.log_panel = Some(LogPanel {
+            scroll: 0,
+            follow: true,
+        });
+    }
+
+    /// Movement scrolls the log panel, the bottom follows new lines again; any other key
+    /// closes it, and does nothing else.
+    fn on_log_key(&mut self, key: KeyEvent) {
+        let Some(panel) = self.log_panel.as_mut() else {
+            return;
+        };
+        let page = self.viewport.log_height.max(1);
+        let max = self.viewport.log_lines.saturating_sub(page);
+        let at = if panel.follow {
+            max
+        } else {
+            panel.scroll.min(max)
+        };
+        let scroll = match self.keymap.action_for(Context::Picker, key) {
+            Some(KeyAction::Up) => at.saturating_sub(1),
+            Some(KeyAction::Down) => (at + 1).min(max),
+            Some(KeyAction::PageUp) => at.saturating_sub(page),
+            Some(KeyAction::PageDown) => (at + page).min(max),
+            Some(KeyAction::Top) => 0,
+            Some(KeyAction::Bottom) => max,
+            _ => {
+                self.log_panel = None;
+                return;
+            }
+        };
+        *panel = LogPanel {
+            scroll,
+            follow: scroll == max,
+        };
+    }
+
+    // ---------------------------------------------------------------- palette
+
+    fn open_palette(&mut self) {
+        let mut items = Vec::new();
+        let mut add = |label: &str, cmd| {
+            items.push(PaletteItem {
+                label: label.to_owned(),
+                cmd,
+            })
+        };
+        if self.current_entry().is_some() {
+            if self.mode != Mode::Detail {
+                add("Open secret", PaletteCmd::Open);
+            }
+            add("Browse to secret's directory", PaletteCmd::BrowseHere);
+        }
+        if self.current_path().is_some() {
+            add("Copy path", PaletteCmd::CopyPath);
+            add(
+                "Copy as vault command",
+                PaletteCmd::Key(KeyAction::CopyCommand),
+            );
+            add("Copy web UI URL", PaletteCmd::Key(KeyAction::CopyUrl));
+            add(
+                "Open in the web UI",
+                PaletteCmd::Key(KeyAction::OpenBrowser),
+            );
+        }
+        if self
+            .detail
+            .as_ref()
+            .is_some_and(|d| self.mode == Mode::Detail && matches!(d.state, DetailState::Loaded(_)))
+        {
+            add("Show as JSON", PaletteCmd::Key(KeyAction::ShowJson));
+            add("Show as YAML", PaletteCmd::Key(KeyAction::ShowYaml));
+            add(
+                "Copy as vault command",
+                PaletteCmd::Key(KeyAction::CopyCommand),
+            );
+            add(
+                "Copy every field as KEY=value",
+                PaletteCmd::Key(KeyAction::CopyEnv),
+            );
+        }
+        add("Go to path…", PaletteCmd::Go);
+        add("Refresh index", PaletteCmd::Refresh);
+        add(
+            "Show the log and Vault requests",
+            PaletteCmd::Key(KeyAction::Log),
+        );
+        for (i, name) in self
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.active_profile)
+        {
+            items.push(PaletteItem {
+                label: format!("Switch profile: {name}"),
+                cmd: PaletteCmd::SwitchProfile(i),
+            });
+        }
+        items.push(PaletteItem {
+            label: "Show keybindings".into(),
+            cmd: PaletteCmd::Help,
+        });
+        items.push(PaletteItem {
+            label: "Quit".into(),
+            cmd: PaletteCmd::Quit,
+        });
+        let mut palette = Palette {
+            items,
+            ..Palette::default()
+        };
+        self.filter_palette(&mut palette);
+        self.palette = Some(palette);
+    }
+
+    fn filter_palette(&mut self, palette: &mut Palette) {
+        let labels: Vec<&str> = palette.items.iter().map(|i| i.label.as_str()).collect();
+        palette.filtered = self
+            .searcher
+            .search(&palette.query, &labels)
+            .into_iter()
+            .map(|h| h.idx)
+            .collect();
+        palette
+            .state
+            .select((!palette.filtered.is_empty()).then_some(0));
+    }
+
+    /// The palette filter is a text field: printable keys edit it, and its picker
+    /// bindings apply to the other keys. Global actions are swallowed while it is open.
+    fn on_palette_key(&mut self, key: KeyEvent) -> Vec<Effect> {
+        let Some(mut palette) = self.palette.take() else {
+            return Vec::new();
+        };
+        let height = self.viewport.picker_height;
+        let len = palette.filtered.len();
+        match key.code {
+            KeyCode::Char(c) if Key::from_event(key).is_text() => {
+                palette.query.push(c);
+                self.filter_palette(&mut palette);
+            }
+            KeyCode::Backspace => {
+                palette.query.pop();
+                self.filter_palette(&mut palette);
+            }
+            _ => match self.keymap.action_in_text(Context::Picker, key) {
+                Some(KeyAction::Cancel) => return Vec::new(),
+                Some(KeyAction::Select) => {
+                    let cmd = palette
+                        .state
+                        .selected()
+                        .and_then(|i| palette.filtered.get(i))
+                        .map(|&i| palette.items[i].cmd);
+                    return cmd.map(|c| self.run_palette(c)).unwrap_or_default();
+                }
+                Some(action) => _ = palette.state.movement(action, len, height),
+                None => {}
+            },
+        }
+        self.palette = Some(palette);
+        Vec::new()
+    }
+
+    fn run_palette(&mut self, cmd: PaletteCmd) -> Vec<Effect> {
+        match cmd {
+            PaletteCmd::Open => {
+                return self
+                    .current_entry()
+                    .map(|e| self.open_entry(e))
+                    .unwrap_or_default();
+            }
+            PaletteCmd::BrowseHere => {
+                if let Some(entry) = self.current_entry() {
+                    self.detail = None;
+                    self.browse_to(&entry);
+                }
+            }
+            PaletteCmd::CopyPath => return self.copy_path(),
+            PaletteCmd::Refresh => return self.start_crawl(true),
+            PaletteCmd::Go => self.prompt = Some(String::new()),
+            PaletteCmd::Key(action) if self.mode == Mode::Detail => {
+                return self.on_detail_action(action);
+            }
+            PaletteCmd::Key(action) => return self.on_global_action(action),
+            PaletteCmd::SwitchProfile(i) => return vec![Effect::SwitchProfile(i)],
+            PaletteCmd::Help => self.help = Some(0),
+            PaletteCmd::Quit => self.should_quit = true,
+        }
+        Vec::new()
+    }
+}
+
+/// Copy something that is not secret.
+fn copy(what: &str, value: String) -> Vec<Effect> {
+    vec![Effect::Copy {
+        what: what.into(),
+        value: SecretString::from(value),
+        sensitive: false,
+    }]
+}
+
+/// A list's cursor and its scroll offset (the first row drawn), kept by dispatch.
+///
+/// [`Cursor::select`] leaves the offset alone; the renderer reconciles it with
+/// [`Cursor::offset`], and the next movement starts from what was drawn.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Cursor {
+    selected: Option<usize>,
+    scroll: usize,
+}
+
+impl Cursor {
+    pub fn selected(&self) -> Option<usize> {
+        self.selected
+    }
+
+    pub fn select(&mut self, index: Option<usize>) {
+        self.selected = index;
+    }
+
+    /// The first row to draw for a `viewport`-row window over `len` rows.
+    pub fn offset(&self, len: usize, viewport: usize) -> usize {
+        scroll_to_keep(self.scroll, self.selected.unwrap_or(0), len, viewport)
+    }
+
+    fn go(&mut self, target: Option<usize>, len: usize, viewport: usize) {
+        let drawn = self.offset(len, viewport);
+        self.selected = target;
+        self.scroll = scroll_to_keep(drawn, target.unwrap_or(0), len, viewport);
+    }
+
+    /// Apply a movement action; `false` when `action` is not one.
+    fn movement(&mut self, action: KeyAction, len: usize, viewport: usize) -> bool {
+        let page = viewport.max(1) as isize;
+        let target = match action {
+            KeyAction::Up => step(self.selected, len, -1),
+            KeyAction::Down => step(self.selected, len, 1),
+            KeyAction::PageUp => step(self.selected, len, -page),
+            KeyAction::PageDown => step(self.selected, len, page),
+            KeyAction::Top => (len > 0).then_some(0),
+            KeyAction::Bottom => len.checked_sub(1),
+            _ => return false,
+        };
+        self.go(target, len, viewport);
+        true
+    }
+}
+
+fn step(current: Option<usize>, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let cur = current.unwrap_or(0) as isize;
+    Some((cur + delta).clamp(0, len as isize - 1) as usize)
+}
+
+/// The first visible row that keeps `cursor` in view within a `viewport`-row window.
+///
+/// The window does not move until the cursor comes within [`SCROLL_MARGIN`] rows of its
+/// edge, so moving up from the bottom of a long list moves the cursor, not the list. At
+/// either end the window is pinned.
+pub fn scroll_to_keep(scroll: usize, cursor: usize, rows: usize, viewport: usize) -> usize {
+    if rows <= viewport || viewport == 0 {
+        return 0;
+    }
+    let margin = SCROLL_MARGIN.min(viewport.saturating_sub(1) / 2);
+    let last_start = rows - viewport;
+    if cursor < scroll + margin {
+        return cursor.saturating_sub(margin);
+    }
+    if cursor + margin >= scroll + viewport {
+        return (cursor + margin + 1 - viewport).min(last_start);
+    }
+    scroll.min(last_start)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::index::DirRef;
+
+    fn entry(path: &str) -> SecretEntry {
+        SecretEntry {
+            mount: "secrets".into(),
+            path: path.into(),
+        }
+    }
+
+    fn sample_index() -> Index {
+        Index {
+            mounts: vec!["secrets".into()],
+            entries: vec![
+                entry("prd/payments/stripe/api"),
+                entry("prd/payments/stripe/webhook"),
+                entry("stg/payments/stripe/api"),
+            ],
+            unlisted: vec![DirRef {
+                mount: "secrets".into(),
+                dir: "locked/".into(),
+            }],
+            indexed_at: Some(SystemTime::now()),
+        }
+    }
+
+    fn app() -> App {
+        let (mut app, _) = App::new(
+            vec!["staging".into(), "playground".into()],
+            0,
+            "https://v".into(),
+            Duration::from_secs(1800),
+            Some(sample_index()),
+        );
+        app.crawl = CrawlState::Idle;
+        app
+    }
+
+    fn key(code: KeyCode) -> Action {
+        Action::Key(KeyEvent::from(code))
+    }
+
+    fn ctrl(c: char) -> Action {
+        Action::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn type_str(app: &mut App, s: &str) {
+        for c in s.chars() {
+            app.update(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn read_generation(effects: &[Effect]) -> u64 {
+        match effects {
+            [Effect::Send(Command::ReadSecret { generation, .. })] => *generation,
+            other => panic!("expected a ReadSecret effect, got {other:?}"),
+        }
+    }
+
+    fn secret(fields: &[(&str, &str)]) -> SecretData {
+        SecretData {
+            fields: fields
+                .iter()
+                .map(|(k, v)| (k.to_string(), SecretString::from(v.to_string())))
+                .collect(),
+            version: Some(3),
+            created_time: None,
+        }
+    }
+
+    #[test]
+    fn startup_checks_token_and_crawls() {
+        let (_, effects) = App::new(
+            vec!["p".into()],
+            0,
+            "a".into(),
+            Duration::from_secs(60),
+            None,
+        );
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                Effect::Send(Command::CheckToken),
+                Effect::Send(Command::Crawl)
+            ]
+        ));
+    }
+
+    #[test]
+    fn typing_filters_without_any_effect() {
+        let mut app = app();
+        for c in "stg api".chars() {
+            assert!(
+                app.update(key(KeyCode::Char(c))).is_empty(),
+                "typing must never hit the network"
+            );
+        }
+        assert_eq!(app.hits.len(), 1);
+        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
+    }
+
+    #[test]
+    fn enter_reads_secret_and_stale_responses_are_dropped() {
+        let mut app = app();
+        type_str(&mut app, "webhook");
+        let first = read_generation(&app.update(key(KeyCode::Enter)));
+        app.update(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Search);
+        app.update(key(KeyCode::Enter));
+        let second = app.detail.as_ref().unwrap().generation;
+        assert_ne!(first, second);
+
+        app.update(Action::Event(AppEvent::Secret {
+            generation: first,
+            entry: entry("prd/payments/stripe/webhook"),
+            result: Ok(secret(&[("OLD", "x")])),
+        }));
+        assert!(matches!(
+            app.detail.as_ref().unwrap().state,
+            DetailState::Loading
+        ));
+
+        app.update(Action::Event(AppEvent::Secret {
+            generation: second,
+            entry: entry("prd/payments/stripe/webhook"),
+            result: Ok(secret(&[("KEY", "value")])),
+        }));
+        assert!(matches!(
+            app.detail.as_ref().unwrap().state,
+            DetailState::Loaded(_)
+        ));
+    }
+
+    #[test]
+    fn copy_field_is_sensitive_and_reveal_toggles() {
+        let mut app = app();
+        type_str(&mut app, "webhook");
+        let generation = read_generation(&app.update(key(KeyCode::Enter)));
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: entry("prd/payments/stripe/webhook"),
+            result: Ok(secret(&[("A", "1"), ("B", "2")])),
+        }));
+        assert!(
+            app.detail.as_ref().unwrap().revealed.is_empty(),
+            "masked by default"
+        );
+        app.update(key(KeyCode::Char('j')));
+        app.update(key(KeyCode::Char('r')));
+        assert_eq!(app.detail.as_ref().unwrap().revealed, BTreeSet::from([1]));
+        match app.update(key(KeyCode::Char('c'))).as_slice() {
+            [
+                Effect::Copy {
+                    what,
+                    value,
+                    sensitive: true,
+                },
+            ] => {
+                assert_eq!(what, "B");
+                assert_eq!(value.expose_secret(), "2");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn not_found_removes_entry_from_index() {
+        let mut app = app();
+        type_str(&mut app, "webhook");
+        let generation = read_generation(&app.update(key(KeyCode::Enter)));
+        let effects = app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: entry("prd/payments/stripe/webhook"),
+            result: Err(VaultError::NotFound),
+        }));
+        assert!(matches!(effects.as_slice(), [Effect::SaveCache]));
+        assert_eq!(app.index.entries.len(), 2);
+        assert!(app.flash.as_ref().unwrap().error);
+    }
+
+    #[test]
+    fn browse_navigation_round_trip() {
+        let mut app = app();
+        type_str(&mut app, "stg api");
+        app.update(key(KeyCode::Tab));
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.browse.dir, "stg/payments/stripe/");
+        assert_eq!(app.current_entry(), Some(entry("stg/payments/stripe/api")));
+
+        for _ in 0..3 {
+            app.update(key(KeyCode::Backspace));
+        }
+        assert_eq!(app.browse.dir, "");
+        assert_eq!(app.selected_node().unwrap().name, "stg");
+        app.update(key(KeyCode::Backspace));
+        assert_eq!(app.browse.mount, None);
+
+        app.update(key(KeyCode::Enter)); // into `secrets`
+        let names: Vec<_> = app
+            .browse
+            .nodes
+            .iter()
+            .map(|n| (n.kind, n.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                (NodeKind::Dir, "prd"),
+                (NodeKind::Dir, "stg"),
+                (NodeKind::Unlisted, "locked")
+            ]
+        );
+    }
+
+    #[test]
+    fn manual_refresh_reloads_token_and_ignores_double_press() {
+        let mut app = app();
+        let effects = app.update(ctrl('r'));
+        assert!(matches!(
+            effects.as_slice(),
+            [
+                Effect::Send(Command::ReloadToken),
+                Effect::Send(Command::CheckToken),
+                Effect::Send(Command::Crawl)
+            ]
+        ));
+        assert!(app.update(ctrl('r')).is_empty());
+    }
+
+    #[test]
+    fn page_keys_move_by_the_visible_list_height() {
+        let mut app = app();
+        type_str(&mut app, "stripe");
+        assert_eq!(app.hits.len(), 3);
+        app.viewport.list_height = 2;
+        app.update(key(KeyCode::PageDown));
+        assert_eq!(app.search_state.selected(), Some(2));
+        app.update(key(KeyCode::PageUp));
+        assert_eq!(app.search_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn home_and_end_jump_to_the_ends_of_the_search_list() {
+        let mut app = app();
+        type_str(&mut app, "stripe");
+        app.update(key(KeyCode::End));
+        assert_eq!(app.search_state.selected(), Some(2));
+        app.update(key(KeyCode::Home));
+        assert_eq!(app.search_state.selected(), Some(0));
+        assert_eq!(app.query, "stripe", "Home/End must not edit the query");
+    }
+
+    #[test]
+    fn esc_leaves_the_query_and_keys_act_on_the_results() {
+        let mut app = app();
+        type_str(&mut app, "stripe");
+        app.update(key(KeyCode::Esc));
+        assert_eq!(app.focus, Focus::Results);
+        assert_eq!(app.query, "stripe", "esc keeps the query");
+        app.update(key(KeyCode::Char('G')));
+        assert_eq!(app.search_state.selected(), Some(2));
+        app.update(key(KeyCode::Char('g')));
+        assert_eq!(app.search_state.selected(), Some(0));
+        assert!(matches!(
+            app.update(key(KeyCode::Char('y'))).as_slice(),
+            [Effect::Copy {
+                sensitive: false,
+                ..
+            }]
+        ));
+        app.update(key(KeyCode::Char('/')));
+        assert_eq!(app.focus, Focus::Query);
+        type_str(&mut app, " api");
+        assert_eq!(app.query, "stripe api");
+        app.update(key(KeyCode::Esc));
+        app.update(key(KeyCode::Esc));
+        assert_eq!(app.query, "", "esc on the results clears the query");
+    }
+
+    #[test]
+    fn ctrl_u_clears_the_query_but_pages_the_results() {
+        let mut app = app();
+        type_str(&mut app, "stripe");
+        app.update(ctrl('u'));
+        assert_eq!(app.query, "");
+        type_str(&mut app, "stripe");
+        app.update(key(KeyCode::End));
+        app.update(key(KeyCode::Esc));
+        app.update(ctrl('u'));
+        assert_eq!(app.query, "stripe");
+        assert_eq!(app.search_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn opening_from_the_query_comes_back_to_the_results() {
+        let mut app = app();
+        type_str(&mut app, "webhook");
+        app.update(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Detail);
+        app.update(key(KeyCode::Char('q')));
+        assert_eq!(app.mode, Mode::Search, "q goes back from a secret");
+        assert_eq!(app.focus, Focus::Results);
+        app.update(key(KeyCode::Char('q')));
+        assert!(app.should_quit, "q quits from the results");
+    }
+
+    #[test]
+    fn help_scrolls_with_movement_and_any_other_key_closes_it() {
+        let mut app = app();
+        app.update(key(KeyCode::Esc));
+        app.viewport.help_height = 5;
+        app.viewport.help_lines = 20;
+        app.update(key(KeyCode::Char('?')));
+        assert_eq!(app.help, Some(0));
+        app.update(key(KeyCode::Char('j')));
+        app.update(key(KeyCode::PageDown));
+        assert_eq!(app.help, Some(6));
+        app.update(key(KeyCode::Char('G')));
+        assert_eq!(app.help, Some(15));
+        let effects = app.update(key(KeyCode::Char('y')));
+        assert!(effects.is_empty(), "the closing key does nothing else");
+        assert_eq!(app.help, None);
+    }
+
+    #[test]
+    fn scrolling_keeps_a_margin_and_moving_back_moves_the_cursor_only() {
+        let mut c = Cursor::default();
+        c.select(Some(0));
+        for _ in 0..12 {
+            c.movement(KeyAction::Down, 30, 10);
+        }
+        assert_eq!(c.selected(), Some(12));
+        assert_eq!(
+            c.offset(30, 10),
+            5,
+            "two rows stay visible below the cursor"
+        );
+        c.movement(KeyAction::Up, 30, 10);
+        assert_eq!(c.offset(30, 10), 5, "the window holds still");
+        c.movement(KeyAction::Bottom, 30, 10);
+        assert_eq!(c.offset(30, 10), 20, "pinned at the end");
+        assert_eq!(scroll_to_keep(0, 3, 4, 10), 0, "short lists never scroll");
+    }
+
+    #[test]
+    fn a_scope_cannot_be_left() {
+        let mut app = app();
+        app.set_scope(
+            Scope::new(vec![DirRef {
+                mount: "secrets".into(),
+                dir: "prd/payments/".into(),
+            }])
+            .unwrap(),
+        );
+        app.update(key(KeyCode::Esc));
+
+        // `:` refuses secrets and directories outside, without a request.
+        for path in [
+            "secrets/stg/payments/stripe/api",
+            "secrets/stg/",
+            "secrets/prd/payments/../../stg/payments/stripe/api",
+        ] {
+            app.update(key(KeyCode::Char(':')));
+            type_str(&mut app, path);
+            assert!(app.update(key(KeyCode::Enter)).is_empty(), "{path}");
+            assert!(app.flash.as_ref().unwrap().error, "{path}");
+        }
+        app.update(key(KeyCode::Char(':')));
+        type_str(&mut app, "secrets/prd/payments/stripe/api");
+        read_generation(&app.update(key(KeyCode::Enter)));
+
+        // The browser starts at the root and stops there.
+        app.update(key(KeyCode::Esc));
+        app.mode = Mode::Browse;
+        app.browse.mount = Some("secrets".into());
+        app.browse.dir = "prd/payments/stripe/".into();
+        app.update(key(KeyCode::Backspace));
+        assert_eq!(app.browse.dir, "prd/payments/");
+        app.update(key(KeyCode::Backspace));
+        assert_eq!(app.browse.dir, "prd/payments/");
+        assert_eq!(app.browse.mount.as_deref(), Some("secrets"));
+    }
+
+    #[test]
+    fn go_prompt_opens_pasted_paths_and_indexes_new_secrets() {
+        let mut app = app();
+        app.update(key(KeyCode::Esc));
+        app.update(key(KeyCode::Char(':')));
+        assert_eq!(app.prompt.as_deref(), Some(""));
+        type_str(&mut app, "secrets/stg/payments");
+        app.update(key(KeyCode::Enter));
+        assert_eq!(app.mode, Mode::Browse);
+        assert_eq!(app.browse.dir, "stg/payments/");
+
+        app.update(Action::Paste(
+            "vault kv get -mount=secrets new/one\n".into(),
+        ));
+        assert_eq!(
+            app.prompt.as_deref(),
+            Some("vault kv get -mount=secrets new/one")
+        );
+        let generation = read_generation(&app.update(key(KeyCode::Enter)));
+        let effects = app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: entry("new/one"),
+            result: Ok(secret(&[("K", "v")])),
+        }));
+        assert!(matches!(effects.as_slice(), [Effect::SaveCache]));
+        assert!(app.index.entries.contains(&entry("new/one")));
+
+        app.update(key(KeyCode::Esc));
+        app.update(Action::Paste("not a path at all".into()));
+        app.update(key(KeyCode::Enter));
+        assert!(app.flash.as_ref().unwrap().error);
+    }
+
+    #[test]
+    fn paste_in_the_query_is_text() {
+        let mut app = app();
+        app.update(Action::Paste("stripe q".into()));
+        assert_eq!(app.query, "stripe q");
+        assert!(!app.should_quit);
+        assert!(app.prompt.is_none());
+    }
+
+    #[test]
+    fn copy_command_url_and_fields() {
+        let mut app = app();
+        type_str(&mut app, "webhook");
+        app.update(key(KeyCode::Esc));
+        let copied = |effects: Vec<Effect>| match effects.as_slice() {
+            [
+                Effect::Copy {
+                    value, sensitive, ..
+                },
+            ] => (value.expose_secret().to_owned(), *sensitive),
+            other => panic!("unexpected {other:?}"),
+        };
+        assert_eq!(
+            copied(app.update(key(KeyCode::Char('Y')))),
+            (
+                "vault kv get -mount=secrets prd/payments/stripe/webhook".into(),
+                false
+            )
+        );
+        assert_eq!(
+            copied(app.update(key(KeyCode::Char('U')))).0,
+            "https://v/ui/vault/secrets/secrets/kv/prd%2Fpayments%2Fstripe%2Fwebhook/details"
+        );
+        assert!(matches!(
+            app.update(key(KeyCode::Char('o'))).as_slice(),
+            [Effect::OpenUrl(_)]
+        ));
+        let generation = read_generation(&app.update(key(KeyCode::Enter)));
+        app.update(Action::Event(AppEvent::Secret {
+            generation,
+            entry: entry("prd/payments/stripe/webhook"),
+            result: Ok(secret(&[("A", "1"), ("B", "two words")])),
+        }));
+        assert_eq!(
+            copied(app.update(key(KeyCode::Char('E')))),
+            ("A=1\nB='two words'".into(), true)
+        );
+        app.update(key(KeyCode::Char('J')));
+        assert_eq!(app.detail.as_ref().unwrap().view, Some(Format::Json));
+        let masked = app.detail.as_ref().unwrap().document(false).unwrap();
+        assert!(
+            !masked.expose_secret().contains("two words"),
+            "masked until revealed"
+        );
+        let (doc, sensitive) = copied(app.update(key(KeyCode::Char('c'))));
+        assert!(sensitive);
+        assert!(
+            doc.contains("\"B\": \"two words\""),
+            "copies real values: {doc}"
+        );
+        app.update(key(KeyCode::Char('Y')));
+        assert_eq!(app.detail.as_ref().unwrap().view, Some(Format::Yaml));
+        assert_eq!(
+            copied(app.update(key(KeyCode::Char('c')))).0,
+            "A: \"1\"\nB: two words"
+        );
+        app.update(key(KeyCode::Char('Y')));
+        assert_eq!(
+            app.detail.as_ref().unwrap().view,
+            None,
+            "again: back to the fields"
+        );
+        app.update(key(KeyCode::Char('J')));
+        app.update(key(KeyCode::Esc));
+        assert_eq!(app.mode, Mode::Detail, "esc leaves the view first");
+        assert_eq!(app.detail.as_ref().unwrap().view, None);
+    }
+
+    #[test]
+    fn preview_fetches_metadata_once_the_cursor_rests() {
+        let mut app = app();
+        type_str(&mut app, "stripe");
+        app.update(key(KeyCode::Esc));
+        let first = app.current_entry().unwrap();
+        assert!(matches!(
+            app.update(key(KeyCode::Char('v'))).as_slice(),
+            [Effect::Send(Command::ReadMetadata(e))] if *e == first
+        ));
+        app.update(key(KeyCode::Char('j')));
+        let second = app.current_entry().unwrap();
+        let now = Instant::now();
+        assert!(app.preview_fetch(now).is_empty(), "moving starts the delay");
+        assert!(app.preview_fetch(now).is_empty(), "not due yet");
+        assert!(matches!(
+            app.preview_fetch(now + PREVIEW_DELAY).as_slice(),
+            [Effect::Send(Command::ReadMetadata(e))] if *e == second
+        ));
+        assert!(
+            app.preview_fetch(now + PREVIEW_DELAY * 2).is_empty(),
+            "pending, not resent"
+        );
+        app.update(Action::Event(AppEvent::Metadata {
+            entry: second.clone(),
+            result: Ok(SecretMeta::default()),
+        }));
+        assert!(app.metadata.contains_key(&second));
+        app.update(key(KeyCode::Char('v')));
+        assert!(app.preview_entry().is_none());
+    }
+
+    #[test]
+    fn refreshed_index_keeps_selection_and_reports_diff() {
+        let mut app = app();
+        type_str(&mut app, "api");
+        app.update(key(KeyCode::Down));
+        let selected = app.current_entry().unwrap();
+        let mut index = sample_index();
+        index.entries.insert(0, entry("aaa/new/api"));
+        index
+            .entries
+            .retain(|e| e.path != "prd/payments/stripe/webhook");
+        app.crawl = CrawlState::Running(Progress::default());
+        let effects = app.update(Action::Event(AppEvent::CrawlDone(Ok(index))));
+        assert!(matches!(effects.as_slice(), [Effect::SaveCache]));
+        assert_eq!(app.current_entry().unwrap(), selected);
+        assert_eq!(app.flash.as_ref().unwrap().text, "Index updated: +1 −1");
+    }
+
+    #[test]
+    fn auto_refresh_only_when_due_and_token_valid() {
+        let mut app = app();
+        app.last_crawl = Some(Instant::now());
+        app.token = TokenState::Valid {
+            name: "me".into(),
+            expires_at: None,
+        };
+        assert!(app.update(Action::Tick).is_empty());
+        app.last_crawl = Instant::now().checked_sub(Duration::from_secs(3600));
+        assert!(matches!(
+            app.update(Action::Tick).as_slice(),
+            [Effect::Send(Command::Crawl)]
+        ));
+        app.crawl = CrawlState::Idle;
+        app.last_crawl = Instant::now().checked_sub(Duration::from_secs(3600));
+        app.token = TokenState::Invalid("expired".into());
+        assert!(app.update(Action::Tick).is_empty());
+    }
+
+    #[test]
+    fn palette_switch_profile() {
+        let mut app = app();
+        app.update(ctrl('p'));
+        type_str(&mut app, "playground");
+        assert!(matches!(
+            app.update(key(KeyCode::Enter)).as_slice(),
+            [Effect::SwitchProfile(1)]
+        ));
+        assert!(app.palette.is_none());
+    }
+}

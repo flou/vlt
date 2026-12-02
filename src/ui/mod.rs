@@ -1,0 +1,313 @@
+mod browse;
+mod detail;
+mod log;
+mod overlay;
+mod preview;
+mod search;
+mod text;
+
+use std::cell::Cell;
+use std::time::{Instant, SystemTime};
+
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::Paragraph;
+
+use crate::app::{App, CrawlState, Focus, Mode, TokenState, Viewport};
+use crate::keymap::{Action, Context};
+use crate::share::Format;
+
+/// Vault's brand yellow (#FFD814), unless the profile sets its own colour.
+const VAULT_YELLOW: Color = Color::Rgb(255, 216, 20);
+pub(crate) const DIM: Style = Style::new().fg(Color::DarkGray);
+
+thread_local! {
+    /// The frame's accent colour. Set by `draw` from the app, so that the many small
+    /// helpers that style a heading or a key don't all need the app passed in.
+    static ACCENT: Cell<Color> = const { Cell::new(VAULT_YELLOW) };
+}
+
+pub(crate) fn accent() -> Color {
+    ACCENT.with(Cell::get)
+}
+
+/// The characters a search matched.
+pub(crate) fn match_style() -> Style {
+    Style::new().fg(accent()).add_modifier(Modifier::BOLD)
+}
+/// A revealed secret value: the terminal's own colour, apart from the yellow keys and
+/// the dimmed masks.
+pub(crate) const VALUE: Style = Style::new();
+pub(crate) const SELECTED: Style = Style::new()
+    .bg(Color::Rgb(45, 50, 60))
+    .add_modifier(Modifier::BOLD);
+
+/// Draws a frame. Rendering only reads the app; it returns what it measured, for the
+/// next key press to page and scroll by.
+pub fn draw(f: &mut Frame, app: &App) -> Viewport {
+    ACCENT.with(|a| a.set(app.accent.unwrap_or(VAULT_YELLOW)));
+    let mut viewport = app.viewport;
+    let area = f.area();
+    let [header, body, footer] = Layout::vertical([
+        Constraint::Length(1),
+        Constraint::Min(1),
+        Constraint::Length(1),
+    ])
+    .areas(area);
+    draw_header(f, header, app);
+    match app.mode {
+        Mode::Search => viewport.list_height = search::draw(f, body, app),
+        Mode::Browse => viewport.list_height = browse::draw(f, body, app),
+        Mode::Detail => viewport.detail_height = detail::draw(f, body, app),
+    }
+    draw_footer(f, footer, app);
+    if app.palette.is_some() {
+        viewport.picker_height = overlay::palette(f, area, app);
+    }
+    if let Some(scroll) = app.help {
+        (viewport.help_height, viewport.help_lines) = overlay::help(f, area, app, scroll);
+    }
+    if let Some(panel) = app.log_panel {
+        (viewport.log_height, viewport.log_lines) = log::draw(f, area, app, panel);
+    }
+    viewport
+}
+
+/// Left and right aligned lines on one row; the right part is dropped if it
+/// does not fit.
+fn split_row(f: &mut Frame, area: Rect, left: Line, right: Line) {
+    let right_width = right.width() as u16;
+    if right_width + left.width() as u16 + 2 <= area.width {
+        let [l, r] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(area);
+        f.render_widget(Paragraph::new(left), l);
+        f.render_widget(Paragraph::new(right), r);
+    } else {
+        f.render_widget(Paragraph::new(left), area);
+    }
+}
+
+fn draw_header(f: &mut Frame, area: Rect, app: &App) {
+    let mut left = Line::from(vec![
+        Span::styled(
+            " vlt ",
+            Style::new()
+                .fg(Color::Black)
+                .bg(accent())
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            app.profile_name().to_owned(),
+            Style::new().add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(format!("  {}", app.addr), DIM),
+    ]);
+    if let Some(scope) = &app.scope {
+        left.push_span(Span::styled(
+            format!("  path: {}", scope.label()),
+            Style::new().fg(accent()),
+        ));
+    }
+    let token = match &app.token {
+        TokenState::Checking => Span::styled("○ checking token… ", DIM),
+        TokenState::Valid {
+            expires_at: Some(at),
+            ..
+        } if *at <= Instant::now() => Span::styled(
+            "● token expired, run vault login then ^R ",
+            Style::new().fg(Color::Red),
+        ),
+        TokenState::Valid { name, expires_at } => {
+            let ttl = expires_at
+                .map(|at| format!(" · {}", text::duration(at - Instant::now())))
+                .unwrap_or_default();
+            Span::styled(format!("● {name}{ttl} "), Style::new().fg(Color::Green))
+        }
+        TokenState::Invalid(_) => Span::styled(
+            "● no valid token, run vault login then ^R ",
+            Style::new().fg(Color::Red),
+        ),
+    };
+    split_row(f, area, left, Line::from(token));
+}
+
+fn index_status(app: &App) -> Vec<Span<'static>> {
+    let mut spans = Vec::new();
+    if let CrawlState::Running(p) = app.crawl {
+        spans.push(Span::styled(
+            format!("⟳ indexing… {} dirs · {} secrets", p.dirs, p.secrets),
+            Style::new().fg(Color::Yellow),
+        ));
+        if app.index.indexed_at.is_none() {
+            return spans;
+        }
+        spans.push(Span::styled(" │ ", DIM));
+    }
+    match app.index.indexed_at {
+        None if app.crawl_error.is_some() => spans.push(Span::styled(
+            "no index, see error above (^R to retry)",
+            Style::new().fg(Color::Red),
+        )),
+        None => spans.push(Span::styled("no index yet", DIM)),
+        Some(at) => {
+            let age = SystemTime::now().duration_since(at).unwrap_or_default();
+            spans.push(Span::raw(format!("{} secrets", app.index.entries.len())));
+            spans.push(Span::styled(format!(" · indexed {}", text::ago(age)), DIM));
+            if app.crawl_error.is_some() {
+                spans.push(Span::styled(
+                    " · refresh failed",
+                    Style::new().fg(Color::Red),
+                ));
+            } else if app.is_stale() && app.crawl == CrawlState::Idle {
+                spans.push(Span::styled(
+                    " · stale (^R)",
+                    Style::new().fg(Color::Yellow),
+                ));
+            }
+            if !app.index.unlisted.is_empty() {
+                let n = app.index.unlisted.len();
+                spans.push(Span::styled(
+                    format!(" · {n} dir{} not listable", if n == 1 { "" } else { "s" }),
+                    DIM,
+                ));
+            }
+        }
+    }
+    spans
+}
+
+fn draw_footer(f: &mut Frame, area: Rect, app: &App) {
+    if let Some(prompt) = &app.prompt {
+        draw_prompt(f, area, prompt);
+        return;
+    }
+    let left = match &app.flash {
+        Some(flash) => {
+            let color = if flash.error {
+                Color::Red
+            } else {
+                Color::Green
+            };
+            Line::from(Span::styled(
+                format!(" {}", flash.text),
+                Style::new().fg(color),
+            ))
+        }
+        None => {
+            let mut spans = vec![Span::raw(" ")];
+            spans.extend(index_status(app));
+            Line::from(spans)
+        }
+    };
+    let room = (area.width as usize).saturating_sub(left.width() + 2);
+    let hint = fit_hints(&hints(app), room);
+    split_row(f, area, left, Line::from(Span::styled(hint, DIM)));
+}
+
+/// The `:` prompt, in place of the footer; long input shows its end.
+fn draw_prompt(f: &mut Frame, area: Rect, prompt: &str) {
+    let hint = "⏎ go · esc cancel ";
+    let room = (area.width as usize).saturating_sub(3 + hint.chars().count() + 2);
+    let count = prompt.chars().count();
+    let shown: String = if count > room {
+        let tail: String = prompt.chars().skip(count + 1 - room.max(1)).collect();
+        format!("…{tail}")
+    } else {
+        prompt.to_owned()
+    };
+    let left = Line::from(vec![
+        Span::styled(" : ", Style::new().fg(accent())),
+        Span::raw(shown.clone()),
+    ]);
+    split_row(f, area, left, Line::from(Span::styled(hint, DIM)));
+    let x = area.x + 3 + shown.chars().count() as u16;
+    f.set_cursor_position((x.min(area.right().saturating_sub(1)), area.y));
+}
+
+/// `(key, label)` pairs for the footer, most useful first, from the keymap in effect.
+fn hints(app: &App) -> Vec<(String, &'static str)> {
+    let km = &app.keymap;
+    let bound = |context: Context, action: Action| {
+        km.first_key(context, action)
+            .map(|key| (key, action.hint()))
+    };
+    // While typing, only keys that are not text reach the bindings.
+    let typed = |context: Context, action: Action| {
+        km.keys_for(context, action)
+            .iter()
+            .find(|k| !k.is_text())
+            .map(|k| (k.short(), action.hint()))
+    };
+    let list = |a| bound(Context::List, a);
+    let global = |a| bound(Context::Global, a);
+    let detail = |a| bound(Context::Detail, a);
+    let hints: Vec<Option<(String, &'static str)>> = match app.mode {
+        Mode::Search if app.focus == Focus::Query => vec![
+            typed(Context::List, Action::Open),
+            Some(("esc".into(), "results")),
+            typed(Context::List, Action::ToggleBrowse),
+            typed(Context::Global, Action::Palette),
+            typed(Context::Global, Action::Help),
+        ],
+        Mode::Search => vec![
+            list(Action::Open),
+            list(Action::Search),
+            list(Action::ToggleBrowse),
+            list(Action::TogglePreview),
+            global(Action::CopyPath),
+            global(Action::Go),
+            global(Action::Palette),
+            global(Action::Quit),
+            global(Action::Help),
+        ],
+        Mode::Browse => vec![
+            list(Action::Open),
+            list(Action::Parent),
+            list(Action::Search),
+            list(Action::TogglePreview),
+            global(Action::CopyPath),
+            global(Action::Quit),
+            global(Action::Help),
+        ],
+        Mode::Detail if app.detail.as_ref().is_some_and(|d| d.view.is_some()) => vec![
+            detail(Action::RevealAll),
+            detail(Action::CopyValue).map(|(k, _)| (k, "copy all")),
+            if app.detail.as_ref().and_then(|d| d.view) == Some(Format::Json) {
+                detail(Action::ShowYaml)
+            } else {
+                detail(Action::ShowJson)
+            },
+            detail(Action::Back).map(|(k, _)| (k, "fields")),
+            global(Action::Help),
+        ],
+        Mode::Detail => vec![
+            detail(Action::Reveal),
+            detail(Action::RevealAll),
+            detail(Action::CopyValue),
+            detail(Action::ShowJson),
+            detail(Action::ShowYaml),
+            global(Action::CopyPath),
+            detail(Action::BrowseHere),
+            detail(Action::Back),
+            global(Action::Help),
+        ],
+    };
+    hints.into_iter().flatten().collect()
+}
+
+/// As many hints as fit in `room` columns. The last one (help) is kept; the ones just
+/// before it, the least useful, go first.
+fn fit_hints(hints: &[(String, &str)], room: usize) -> String {
+    let mut parts: Vec<String> = hints.iter().map(|(k, l)| format!("{k} {l}")).collect();
+    while !parts.is_empty() {
+        let line = format!("{} ", parts.join(" · "));
+        if line.chars().count() <= room {
+            return line;
+        }
+        parts.remove(parts.len().saturating_sub(2));
+    }
+    String::new()
+}
