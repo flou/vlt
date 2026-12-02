@@ -5,6 +5,7 @@ use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
+use unicode_width::UnicodeWidthChar;
 
 use super::{DIM, match_style};
 use crate::input::Input;
@@ -52,16 +53,32 @@ pub fn field(f: &mut Frame, area: Rect, input: &Input) -> (u16, u16) {
     (x.min(area.right().saturating_sub(1)), area.y)
 }
 
+/// Terminal columns taken by one char (control characters count as zero).
+fn char_width(c: char) -> usize {
+    UnicodeWidthChar::width(c).unwrap_or(0)
+}
+
+/// Terminal columns taken by `s`.
+pub fn width(s: &str) -> usize {
+    s.chars().map(char_width).sum()
+}
+
 /// A full path with the directory part dimmed, the leaf bold and matched
 /// characters highlighted. Truncated from the left to fit `width`.
 pub fn path_line(path: &str, matched: &[u32], width: usize) -> Line<'static> {
     let chars: Vec<char> = path.chars().collect();
     let leaf_start = chars.iter().rposition(|&c| c == '/').map_or(0, |i| i + 1);
-    let skip = if chars.len() > width && width > 1 {
-        chars.len() - width + 1
-    } else {
-        0
-    };
+    // Columns, not chars: CJK and emoji take two, and ratatui clips on the right,
+    // so a miscount would hide the leaf instead of the prefix.
+    let total: usize = chars.iter().map(|&c| char_width(c)).sum();
+    let mut skip = 0;
+    if total > width && width > 1 {
+        let mut remaining = total;
+        while remaining > width - 1 && skip < chars.len() {
+            remaining -= char_width(chars[skip]);
+            skip += 1;
+        }
+    }
 
     let style_at = |i: usize| {
         if matched.binary_search(&(i as u32)).is_ok() {
@@ -111,6 +128,28 @@ mod tests {
         let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "…/b/leaf");
         assert_eq!(line.width(), 8);
+    }
+
+    #[test]
+    fn path_line_truncates_wide_chars_by_columns() {
+        // 8 columns of text in 8 chars is fine; the same chars as CJK are 16.
+        let line = path_line("秘密/設定/ab/leaf", &[], 10);
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.ends_with("/leaf"), "{text}");
+        assert!(line.width() <= 10, "{} wide: {text}", line.width());
+    }
+
+    #[test]
+    fn path_line_keeps_highlights_aligned_after_wide_skip() {
+        // "日本/ab": skipping the wide prefix must not shift the match on `b` (index 4).
+        let line = path_line("日本語/ab", &[5], 6);
+        let styled: Vec<(&str, bool)> = line
+            .spans
+            .iter()
+            .map(|s| (s.content.as_ref(), s.style == match_style()))
+            .collect();
+        assert_eq!(styled.last(), Some(&("b", true)));
+        assert!(line.width() <= 6);
     }
 
     #[test]

@@ -8,6 +8,22 @@ use super::{DIM, SELECTED, accent};
 use crate::app::App;
 use crate::index::NodeKind;
 
+/// Index of the first segment to show so the breadcrumb fits `width` columns.
+/// Widths are display columns: CJK and emoji segments take two per char.
+fn first_visible(segments: &[&str], width: usize) -> usize {
+    let len_from = |start: usize| -> usize {
+        segments[start..]
+            .iter()
+            .map(|s| super::text::width(s) + 3)
+            .sum::<usize>()
+            + 3
+            + if start > 0 { 4 } else { 0 }
+    };
+    (0..segments.len())
+        .find(|&i| len_from(i) <= width)
+        .unwrap_or(segments.len() - 1)
+}
+
 /// `◆ mount / a / b /`, dropping leading segments (shown as `…`) so the
 /// current directory always stays visible.
 fn breadcrumb(app: &App, width: usize) -> Vec<Span<'static>> {
@@ -20,17 +36,7 @@ fn breadcrumb(app: &App, width: usize) -> Vec<Span<'static>> {
     let segments: Vec<&str> = std::iter::once(mount.as_str())
         .chain(app.browse.dir.split('/').filter(|s| !s.is_empty()))
         .collect();
-    let len_from = |start: usize| -> usize {
-        segments[start..]
-            .iter()
-            .map(|s| s.chars().count() + 3)
-            .sum::<usize>()
-            + 3
-            + if start > 0 { 4 } else { 0 }
-    };
-    let start = (0..segments.len())
-        .find(|&i| len_from(i) <= width)
-        .unwrap_or(segments.len() - 1);
+    let start = first_visible(&segments, width);
     if start > 0 {
         spans.push(Span::styled("… / ", DIM));
     }
@@ -94,4 +100,21 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
         .highlight_symbol(Line::styled("▌ ", Style::new().fg(accent())));
     f.render_stateful_widget(widget, list, &mut state);
     height
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn breadcrumb_counts_columns_not_chars() {
+        // Three 2-char CJK segments: 4 columns each, 7 with separator, so 24 in all
+        // and 21 once the first is dropped for the `… / ` marker.
+        let segments = ["秘密", "設定", "本番"];
+        // Counted as chars they would fit in 18 (3 * 5 + 3); as columns they need 24.
+        assert_eq!(first_visible(&segments, 18), 2);
+        assert_eq!(first_visible(&segments, 21), 1);
+        assert_eq!(first_visible(&segments, 24), 0);
+        assert_eq!(first_visible(&["ab", "cd", "ef"], 18), 0);
+    }
 }

@@ -83,14 +83,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
         f.render_widget(Paragraph::new(Line::styled(" (no fields)", DIM)), body);
         return body.height as usize;
     }
-    let key_width = data
-        .fields
-        .iter()
-        .map(|(k, _)| k.chars().count())
-        .max()
-        .unwrap_or(0)
-        .clamp(4, 40) as u16
-        + 2;
+    let key_width = key_column_width(data.fields.iter().map(|(k, _)| k.as_str()));
     let rows: Vec<Row> = data
         .fields
         .iter()
@@ -131,6 +124,12 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
 
 /// The secret as a JSON or YAML document, values masked until revealed; returns the
 /// rows it has.
+/// Width of the key column in display columns (wide chars take two), clamped,
+/// plus two for the gutter.
+fn key_column_width<'a>(keys: impl Iterator<Item = &'a str>) -> u16 {
+    keys.map(text::width).max().unwrap_or(0).clamp(4, 40) as u16 + 2
+}
+
 fn draw_document(f: &mut Frame, body: Rect, detail: &Detail, format: Format) -> usize {
     let Some(doc) = detail.document(false) else {
         return body.height as usize;
@@ -166,5 +165,18 @@ fn document_line(line: &str, format: Format) -> Line<'static> {
             Line::styled(line.to_owned(), value_style(line))
         }
         None => Line::raw(line.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_column_counts_columns_not_chars() {
+        assert_eq!(key_column_width(["ab", "abcdef"].into_iter()), 8);
+        // Six CJK chars are twelve columns.
+        assert_eq!(key_column_width(["秘密鍵名前値"].into_iter()), 14);
+        assert_eq!(key_column_width(std::iter::empty()), 6);
     }
 }

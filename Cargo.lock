@@ -3314,6 +3314,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "tui-input",
+ "unicode-width",
  "wiremock",
 ]
 
