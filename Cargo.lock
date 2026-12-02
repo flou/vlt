@@ -3316,6 +3316,7 @@ dependencies = [
  "tui-input",
  "unicode-width",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

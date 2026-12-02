@@ -10,6 +10,7 @@ use reqwest::{Method, StatusCode, Url};
 use secrecy::{ExposeSecret, SecretString};
 use serde::Deserialize;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use super::VaultError;
 use super::stats::{Endpoint, RequestStats};
@@ -44,8 +45,15 @@ pub struct TokenInfo {
     pub ttl: Option<Duration>,
 }
 
-/// A KV v2 secret version. Field values are kept in `SecretString` so they are
-/// zeroized on drop and never printed by `Debug`.
+/// A KV v2 secret version. Field values are kept in `SecretString`, so the copy
+/// held here is zeroized on drop and never printed by `Debug`.
+///
+/// That is the whole guarantee. Plaintext can still exist elsewhere for a while:
+/// in the HTTP stack's buffers (reqwest/hyper `Bytes` chunks), in the cache of
+/// anything that rendered or copied a value (terminal buffer, clipboard, the
+/// OS), and in memory the allocator freed without wiping. The response body vlt
+/// reads itself and the clipboard read-back are zeroized, and values are moved,
+/// not cloned, into this type.
 #[derive(Debug)]
 pub struct SecretData {
     pub fields: Vec<(String, SecretString)>,
@@ -413,38 +421,54 @@ impl VaultClient {
         let mut body = self
             .request(Verb::Get, Endpoint::Read, &format!("{mount}/data/{path}"))
             .await?;
-        let data = body["data"].take();
-        let fields = match &data["data"] {
-            Value::Object(map) => map
-                .iter()
-                .map(|(k, v)| {
-                    let text = match v {
-                        Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    (k.clone(), SecretString::from(text))
-                })
-                .collect(),
-            // A soft-deleted current version has `data: null`.
-            _ => return Err(VaultError::NotFound),
-        };
-        Ok(SecretData {
-            fields,
-            version: data["metadata"]["version"].as_u64(),
-            created_time: data["metadata"]["created_time"].as_str().map(str::to_owned),
-        })
+        secret_data(body["data"].take())
     }
+}
+
+/// Builds a [`SecretData`] from the `data` object of a KV v2 read, taking
+/// ownership so each value is moved into its `SecretString` rather than copied:
+/// no second plaintext copy is left behind in the parsed JSON.
+fn secret_data(mut data: Value) -> Result<SecretData, VaultError> {
+    let fields = match data["data"].take() {
+        Value::Object(map) => map
+            .into_iter()
+            .map(|(k, v)| {
+                let text = match v {
+                    Value::String(s) => s,
+                    other => other.to_string(),
+                };
+                (k, SecretString::from(text))
+            })
+            .collect(),
+        // A soft-deleted current version has `data: null`.
+        _ => return Err(VaultError::NotFound),
+    };
+    Ok(SecretData {
+        fields,
+        version: data["metadata"]["version"].as_u64(),
+        created_time: data["metadata"]["created_time"].as_str().map(str::to_owned),
+    })
 }
 
 /// Read the body of `resp`, giving up as soon as it passes `limit` bytes. The
 /// `Content-Length` check refuses an honest oversized body without reading it;
 /// the running total covers chunked bodies and a header that lies.
-async fn read_limited(resp: &mut reqwest::Response, limit: usize) -> Result<Vec<u8>, VaultError> {
+///
+/// The body may hold secret values, so it is zeroized when dropped. It is sized
+/// up front from `Content-Length` (when honest) so growing it does not leave
+/// freed, unzeroized copies behind.
+async fn read_limited(
+    resp: &mut reqwest::Response,
+    limit: usize,
+) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let too_large = || VaultError::ResponseTooLarge { limit };
-    if resp.content_length().is_some_and(|n| n > limit as u64) {
+    let declared = resp.content_length();
+    if declared.is_some_and(|n| n > limit as u64) {
         return Err(too_large());
     }
-    let mut body = Vec::new();
+    let mut body = Zeroizing::new(Vec::with_capacity(
+        declared.map_or(0, |n| n as usize).min(limit),
+    ));
     while let Some(chunk) = resp
         .chunk()
         .await
@@ -500,6 +524,36 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    fn exposed(data: &SecretData) -> Vec<(&str, &str)> {
+        data.fields
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.expose_secret()))
+            .collect()
+    }
+
+    #[test]
+    fn secret_data_keeps_string_values_and_stringifies_the_rest() {
+        let data = serde_json::json!({
+            "data": {"password": "hunter2", "port": 5432, "tls": true},
+            "metadata": {"version": 3, "created_time": "2024-01-01T00:00:00Z"},
+        });
+        let secret = secret_data(data).unwrap();
+        let mut fields = exposed(&secret);
+        fields.sort();
+        assert_eq!(
+            fields,
+            [("password", "hunter2"), ("port", "5432"), ("tls", "true")]
+        );
+        assert_eq!(secret.version, Some(3));
+        assert_eq!(secret.created_time.as_deref(), Some("2024-01-01T00:00:00Z"));
+    }
+
+    #[test]
+    fn secret_data_of_a_soft_deleted_version_is_not_found() {
+        let data = serde_json::json!({"data": null, "metadata": {"version": 2}});
+        assert!(matches!(secret_data(data), Err(VaultError::NotFound)));
+    }
 
     /// A chunked body has no `Content-Length`, so only the running total can
     /// stop it; wiremock always sets the header, hence a raw socket.

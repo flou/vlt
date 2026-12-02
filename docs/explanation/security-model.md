@@ -14,7 +14,21 @@ What vlt prints is held to the same standard. The TUI drops control characters w
 
 ## Values stay in memory
 
-Secret values are held as `SecretString` (from the `secrecy` crate) from the moment they leave the HTTP response. That type zeroes its memory when dropped and prints as `[REDACTED]` if anyone formats it for debugging, so a value can't slip into a log line by accident. The code exposes the plain text only where it is needed: to draw a revealed field, or to put it on the clipboard.
+Secret values are held as `SecretString` (from the `secrecy` crate) from the moment vlt parses the HTTP response. That type zeroes its memory when dropped and prints as `[REDACTED]` if anyone formats it for debugging, so a value can't slip into a log line by accident. The code exposes the plain text only where it is needed: to draw a revealed field, or to put it on the clipboard.
+
+Zeroing is best effort, not a guarantee that no copy survives. What vlt does:
+
+- the response body buffer and the text read back from the clipboard (to check it before clearing) are zeroed when dropped;
+- values move from the parsed response into `SecretString` without being cloned, so no second copy is left in the parsed JSON.
+
+What it can't do, and so what may linger in process memory until it is overwritten:
+
+- the HTTP stack's own buffers (chunks held by reqwest and hyper);
+- the parsed JSON's other parts, and memory the allocator freed before it could be wiped;
+- a revealed value, which is copied into the terminal draw buffer on every frame;
+- the clipboard, the terminal and the operating system, once a value has been handed to them.
+
+This is why memory dumps of the running process are listed under [what vlt doesn't protect against](#what-vlt-doesnt-protect-against).
 
 What *is* written to disk:
 

@@ -92,7 +92,7 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App) -> usize {
             let value = if detail.revealed.contains(&i) {
                 let text = value.expose_secret();
                 let mut lines = text.lines();
-                let first = lines.next().unwrap_or("").to_owned();
+                let first = lines.next().unwrap_or("");
                 let more = lines.count();
                 let mut spans = vec![Span::styled(first, VALUE)];
                 if more > 0 {

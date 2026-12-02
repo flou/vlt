@@ -4,13 +4,15 @@ use std::sync::{Arc, Mutex, TryLockError};
 use std::time::Duration;
 
 use secrecy::{ExposeSecret, SecretString};
+use zeroize::Zeroizing;
 
 /// Where copies go. The real one is the system clipboard; tests use an in-memory one.
 trait Backend: Send + Sync {
     /// Puts `text` on the clipboard. A `sensitive` copy asks clipboard history
     /// managers not to record it.
     fn set(&self, text: &str, sensitive: bool) -> Result<(), String>;
-    fn get(&self) -> Option<String>;
+    /// The current text. It may be our own secret read back, so it is zeroized on drop.
+    fn get(&self) -> Option<Zeroizing<String>>;
     fn clear(&self);
 }
 
@@ -38,8 +40,12 @@ impl Backend for System {
         set.text(text).map_err(|e| e.to_string())
     }
 
-    fn get(&self) -> Option<String> {
-        arboard::Clipboard::new().ok()?.get_text().ok()
+    fn get(&self) -> Option<Zeroizing<String>> {
+        arboard::Clipboard::new()
+            .ok()?
+            .get_text()
+            .ok()
+            .map(Zeroizing::new)
     }
 
     fn clear(&self) {
@@ -196,7 +202,7 @@ impl ExitGuard {
 fn clear_if_unchanged(backend: &dyn Backend, value: &SecretString) {
     if backend
         .get()
-        .is_some_and(|current| current == value.expose_secret())
+        .is_some_and(|current| current.as_str() == value.expose_secret())
     {
         backend.clear();
     }
@@ -222,8 +228,8 @@ mod tests {
             Ok(())
         }
 
-        fn get(&self) -> Option<String> {
-            self.content.lock().unwrap().clone()
+        fn get(&self) -> Option<Zeroizing<String>> {
+            self.content.lock().unwrap().clone().map(Zeroizing::new)
         }
 
         fn clear(&self) {
@@ -272,12 +278,15 @@ mod tests {
         let (mut clipboard, backend) = fake(Duration::from_secs(30));
         clipboard.copy("s3cret".into(), true).unwrap();
         clipboard.clear_pending();
-        assert_eq!(backend.get(), None);
+        assert!(backend.get().is_none());
 
         clipboard.copy("s3cret".into(), true).unwrap();
         backend.set("copied elsewhere", false).unwrap();
         clipboard.clear_pending();
-        assert_eq!(backend.get().as_deref(), Some("copied elsewhere"));
+        assert_eq!(
+            backend.get().as_deref().map(String::as_str),
+            Some("copied elsewhere")
+        );
     }
 
     #[tokio::test]
@@ -285,7 +294,7 @@ mod tests {
         let (mut clipboard, backend) = fake(Duration::from_secs(30));
         clipboard.copy("s3cret".into(), true).unwrap();
         drop(clipboard);
-        assert_eq!(backend.get(), None);
+        assert!(backend.get().is_none());
     }
 
     #[tokio::test]
@@ -294,12 +303,15 @@ mod tests {
         let guard = clipboard.exit_guard();
         clipboard.copy("s3cret".into(), true).unwrap();
         guard.clear_now();
-        assert_eq!(backend.get(), None);
+        assert!(backend.get().is_none());
 
         clipboard.copy("s3cret".into(), true).unwrap();
         backend.set("copied elsewhere", false).unwrap();
         guard.clear_now();
-        assert_eq!(backend.get().as_deref(), Some("copied elsewhere"));
+        assert_eq!(
+            backend.get().as_deref().map(String::as_str),
+            Some("copied elsewhere")
+        );
     }
 
     #[tokio::test]
@@ -315,7 +327,7 @@ mod tests {
         .join();
         assert!(clipboard.pending.is_poisoned());
         guard.clear_now();
-        assert_eq!(backend.get(), None);
+        assert!(backend.get().is_none());
     }
 
     #[tokio::test]
@@ -327,7 +339,7 @@ mod tests {
         // the panic hook would hang the process instead of letting it exit.
         let _held = clipboard.pending.lock().unwrap();
         guard.clear_now();
-        assert_eq!(backend.get().as_deref(), Some("s3cret"));
+        assert_eq!(backend.get().as_deref().map(String::as_str), Some("s3cret"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -335,7 +347,7 @@ mod tests {
         let (mut clipboard, backend) = fake(Duration::from_secs(30));
         clipboard.copy("s3cret".into(), true).unwrap();
         tokio::time::sleep(Duration::from_secs(29)).await;
-        assert_eq!(backend.get().as_deref(), Some("s3cret"));
+        assert_eq!(backend.get().as_deref().map(String::as_str), Some("s3cret"));
         tokio::time::sleep(Duration::from_secs(2)).await;
         // The clear itself runs on the blocking pool.
         for _ in 0..200 {
@@ -345,6 +357,6 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
             tokio::task::yield_now().await;
         }
-        assert_eq!(backend.get(), None);
+        assert!(backend.get().is_none());
     }
 }
