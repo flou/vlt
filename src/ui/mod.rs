@@ -457,6 +457,8 @@ mod tests {
             filtered: vec![0],
             ..Palette::default()
         });
+        // A selected row reserves the two columns of the cursor, as in real use.
+        app.palette.as_mut().unwrap().state.select(Some(0));
         let buf = render(&app);
         let line = (0..20)
             .map(|y| row(&buf, y))
@@ -464,8 +466,8 @@ mod tests {
             .expect("the Quit row");
         assert!(line.contains("Quit"), "{line}");
         assert!(
-            line.trim_end_matches('│').trim_end().ends_with('q'),
-            "{line}"
+            line.ends_with("q │"),
+            "a column of air before the border: {line}"
         );
     }
 

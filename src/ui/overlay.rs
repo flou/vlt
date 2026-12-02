@@ -51,8 +51,9 @@ pub fn palette(f: &mut Frame, area: Rect, app: &App) -> usize {
                 .binding(app.mode)
                 .and_then(|(context, action)| app.keymap.first_key(context, action))
                 .unwrap_or_default();
-            // The key sits at the right edge, after the two columns of the cursor.
-            let room = (list.width as usize).saturating_sub(2);
+            // The key sits at the right edge, after the two columns of the cursor and
+            // with one column of air before the border.
+            let room = (list.width as usize).saturating_sub(2 + 1);
             let pad = room.saturating_sub(item.label.chars().count() + key.chars().count());
             ListItem::new(Line::from(vec![
                 Span::raw(item.label.clone()),
