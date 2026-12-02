@@ -319,6 +319,29 @@ mod tests {
         let _ = fs::remove_dir_all(dir);
     }
 
+    #[test]
+    fn a_valid_header_with_a_corrupt_body_is_unreadable_not_used() {
+        let dir = temp_dir("corrupt");
+        fs::create_dir_all(&dir).unwrap();
+        let check = |text: &str| {
+            fs::write(path(&dir, "p"), text).unwrap();
+            (inspect(&dir, "p", "a"), load(&dir, "p", "a"))
+        };
+        let v = FORMAT_VERSION;
+        for text in [
+            // Current version and address, but an index of the wrong shape.
+            format!(r#"{{"version":{v},"addr":"a","index":{{"entries":[1,2]}}}}"#),
+            format!(r#"{{"version":{v},"addr":"a","index":"nope"}}"#),
+            // A file cut off mid-write after its header.
+            format!(r#"{{"version":{v},"addr":"a","index":{{"mounts":["secrets"],"entr"#),
+        ] {
+            let (saved, loaded) = check(&text);
+            assert!(matches!(saved, Saved::Unreadable(_)), "{text}: {saved:?}");
+            assert_eq!(loaded, None, "{text}");
+        }
+        let _ = fs::remove_dir_all(dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn cache_file_is_private() {

@@ -255,3 +255,333 @@ fn failure(cmd: Command, err: VaultError) -> AppEvent {
         },
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+
+    use serde_json::json;
+    use tokio::sync::mpsc::UnboundedReceiver;
+    use wiremock::matchers::{header, method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use super::*;
+    use crate::index::{DirRef, Scope};
+    use crate::vault::VaultClient;
+
+    fn entry(mount: &str, path: &str) -> SecretEntry {
+        SecretEntry {
+            mount: mount.into(),
+            path: path.into(),
+        }
+    }
+
+    fn token_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vlt-worker-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn profile(server: &MockServer, token_file: &Path) -> Profile {
+        Profile {
+            name: "test".into(),
+            addr: server.uri(),
+            namespace: None,
+            roots: None,
+            token_file: Some(token_file.to_path_buf()),
+            color: None,
+            refresh_secs: None,
+            clipboard_clear_secs: None,
+            concurrency: None,
+            max_requests_per_sec: None,
+            web_ui: None,
+            scope: None,
+        }
+    }
+
+    fn scoped(mut profile: Profile) -> Profile {
+        profile.scope = Scope::new(vec![DirRef {
+            mount: "secrets".into(),
+            dir: "apps/".into(),
+        }]);
+        profile
+    }
+
+    fn start(profile: Profile) -> (UnboundedSender<Command>, UnboundedReceiver<AppEvent>) {
+        let (events, rx) = unbounded_channel();
+        let tx = spawn(
+            profile,
+            crawler::Limits::concurrency(2),
+            Arc::default(),
+            events,
+        );
+        (tx, rx)
+    }
+
+    async fn next(rx: &mut UnboundedReceiver<AppEvent>) -> AppEvent {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("no event within 5s")
+            .expect("worker stopped")
+    }
+
+    async fn requests(server: &MockServer) -> usize {
+        server.received_requests().await.unwrap().len()
+    }
+
+    #[tokio::test]
+    async fn reads_outside_the_scope_are_refused_without_a_request() {
+        let server = MockServer::start().await;
+        let dir = token_dir("scope");
+        let file = dir.join("token");
+        std::fs::write(&file, "t0ken").unwrap();
+        let (tx, mut rx) = start(scoped(profile(&server, &file)));
+
+        // The UI is not trusted to stay inside the scope: the worker refuses on its own.
+        for outside in [entry("secrets", "other/db"), entry("elsewhere", "apps/db")] {
+            tx.send(Command::ReadSecret {
+                generation: 7,
+                entry: outside.clone(),
+            })
+            .unwrap();
+            match next(&mut rx).await {
+                AppEvent::Secret {
+                    generation,
+                    entry,
+                    result,
+                } => {
+                    assert_eq!(generation, 7);
+                    assert_eq!(entry, outside);
+                    assert_eq!(
+                        result.unwrap_err(),
+                        VaultError::OutOfScope("secrets/apps/".into())
+                    );
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            tx.send(Command::ReadMetadata(outside.clone())).unwrap();
+            match next(&mut rx).await {
+                AppEvent::Metadata { entry, result } => {
+                    assert_eq!(entry, outside);
+                    assert!(matches!(result, Err(VaultError::OutOfScope(_))));
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(
+            requests(&server).await,
+            0,
+            "a refused read reached the server"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reads_inside_the_scope_are_sent() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/secrets/metadata/apps/db"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "current_version": 1, "versions": {}
+            }})))
+            .mount(&server)
+            .await;
+        let dir = token_dir("inscope");
+        let file = dir.join("token");
+        std::fs::write(&file, "t0ken").unwrap();
+        let (tx, mut rx) = start(scoped(profile(&server, &file)));
+
+        tx.send(Command::ReadMetadata(entry("secrets", "apps/db")))
+            .unwrap();
+        match next(&mut rx).await {
+            AppEvent::Metadata { result, .. } => assert!(result.is_ok(), "{result:?}"),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(requests(&server).await, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failure_maps_each_command_to_its_own_event() {
+        let err = VaultError::Forbidden;
+        let e = || entry("secrets", "a/b");
+
+        for cmd in [Command::CheckToken, Command::ReloadToken] {
+            assert!(matches!(
+                failure(cmd, err.clone()),
+                AppEvent::Token(Err(VaultError::Forbidden))
+            ));
+        }
+        assert!(matches!(
+            failure(Command::Crawl, err.clone()),
+            AppEvent::CrawlDone(Err(VaultError::Forbidden))
+        ));
+        // Detection never fails: the default links are used instead.
+        assert!(matches!(
+            failure(Command::DetectWebUi, err.clone()),
+            AppEvent::WebUi(WebUi::Kv)
+        ));
+        match failure(
+            Command::ReadSecret {
+                generation: 3,
+                entry: e(),
+            },
+            err.clone(),
+        ) {
+            AppEvent::Secret {
+                generation,
+                entry,
+                result,
+            } => {
+                assert_eq!((generation, entry), (3, e()));
+                assert_eq!(result.unwrap_err(), VaultError::Forbidden);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match failure(Command::ReadMetadata(e()), err) {
+            AppEvent::Metadata { entry, result } => {
+                assert_eq!(entry, e());
+                assert_eq!(result.unwrap_err(), VaultError::Forbidden);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_token_every_command_fails_in_its_own_shape_and_sends_nothing() {
+        let server = MockServer::start().await;
+        let dir = token_dir("notoken");
+        let (tx, mut rx) = start(profile(&server, &dir.join("missing")));
+
+        tx.send(Command::CheckToken).unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            AppEvent::Token(Err(VaultError::NoToken(_)))
+        ));
+        tx.send(Command::Crawl).unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            AppEvent::CrawlDone(Err(VaultError::NoToken(_)))
+        ));
+        tx.send(Command::ReadSecret {
+            generation: 9,
+            entry: entry("secrets", "a"),
+        })
+        .unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            AppEvent::Secret {
+                generation: 9,
+                result: Err(VaultError::NoToken(_)),
+                ..
+            }
+        ));
+        tx.send(Command::ReadMetadata(entry("secrets", "a")))
+            .unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            AppEvent::Metadata {
+                result: Err(VaultError::NoToken(_)),
+                ..
+            }
+        ));
+        assert_eq!(requests(&server).await, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn reload_token_takes_effect_before_the_commands_after_it() {
+        let server = MockServer::start().await;
+        // Only the new token is accepted.
+        Mock::given(method("GET"))
+            .and(path("/v1/auth/token/lookup-self"))
+            .and(header("X-Vault-Token", "fresh"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data": {
+                "display_name": "me", "ttl": 60
+            }})))
+            .mount(&server)
+            .await;
+        let dir = token_dir("reload");
+        let file = dir.join("token");
+        let (tx, mut rx) = start(profile(&server, &file));
+
+        tx.send(Command::CheckToken).unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            AppEvent::Token(Err(VaultError::NoToken(_)))
+        ));
+
+        // `vault login` writes the token; the reload and the check are sent back to
+        // back, and the check must already see the new token.
+        std::fs::write(&file, "fresh\n").unwrap();
+        tx.send(Command::ReloadToken).unwrap();
+        tx.send(Command::CheckToken).unwrap();
+        match next(&mut rx).await {
+            AppEvent::Token(Ok(info)) => assert_eq!(info.display_name, "me"),
+            other => panic!("unexpected {other:?}"),
+        }
+        let sent = server.received_requests().await.unwrap();
+        assert_eq!(sent.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn a_configured_web_ui_is_answered_without_asking_the_server() {
+        let server = MockServer::start().await;
+        let dir = token_dir("webui");
+        // Not even a token: a configured web UI needs no client.
+        let mut p = profile(&server, &dir.join("missing"));
+        p.web_ui = Some(WebUi::Legacy);
+        let (tx, mut rx) = start(p);
+
+        tx.send(Command::DetectWebUi).unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            AppEvent::WebUi(WebUi::Legacy)
+        ));
+        assert_eq!(requests(&server).await, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn detection_asks_the_server_when_no_web_ui_is_configured() {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/sys/seal-status"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "version": "2.7.3", "commit_date": "2026-11-19T20:06:41Z"
+            })))
+            .mount(&server)
+            .await;
+        let dir = token_dir("detect");
+        // No token needed either: seal-status is unauthenticated.
+        let (tx, mut rx) = start(profile(&server, &dir.join("missing")));
+
+        tx.send(Command::DetectWebUi).unwrap();
+        assert!(matches!(
+            next(&mut rx).await,
+            AppEvent::WebUi(WebUi::Legacy)
+        ));
+        assert_eq!(requests(&server).await, 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn web_ui_prefers_the_setting_over_the_server() {
+        let server = MockServer::start().await;
+        let client = VaultClient::new(
+            &server.uri(),
+            secrecy::SecretString::from("t".to_owned()),
+            None,
+        )
+        .unwrap();
+        let dir = token_dir("pref");
+        let mut p = profile(&server, &dir.join("token"));
+        p.web_ui = Some(WebUi::Legacy);
+        assert_eq!(web_ui(&p, &client).await, WebUi::Legacy);
+        assert_eq!(requests(&server).await, 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
