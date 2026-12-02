@@ -49,7 +49,13 @@ pub fn path(dir: &Path, profile: &str) -> PathBuf {
             }
         })
         .collect();
-    dir.join(format!("index-{safe}.json"))
+    // The readable part alone would map `prod.eu` and `prod_eu` to one file, so
+    // two profiles would overwrite each other's index. The hash is of the raw
+    // name (FNV-1a, fixed so it is the same on every run and platform).
+    let hash = profile.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    dir.join(format!("index-{safe}-{:08x}.json", hash >> 32))
 }
 
 /// What is saved for a profile, as [`inspect`] finds it.
@@ -267,6 +273,21 @@ mod tests {
         let paths: Vec<_> = index.entries.iter().map(|e| e.path.as_str()).collect();
         assert_eq!(paths, ["a", "m", "z"]);
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn profiles_whose_names_sanitize_alike_get_different_files() {
+        let dir = Path::new("/d");
+        assert_ne!(path(dir, "prod.eu"), path(dir, "prod_eu"));
+        assert_ne!(path(dir, "a/b"), path(dir, "a_b"));
+        // Stable across runs, and still readable.
+        assert_eq!(path(dir, "prod.eu"), path(dir, "prod.eu"));
+        let name = path(dir, "prod.eu");
+        let name = name.file_name().unwrap().to_str().unwrap();
+        assert!(
+            name.starts_with("index-prod_eu-") && name.ends_with(".json"),
+            "{name}"
+        );
     }
 
     #[test]

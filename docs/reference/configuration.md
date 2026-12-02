@@ -48,7 +48,7 @@ One table per Vault server. Order matters only as the last fallback of [profile 
 
 | Key | Type | Required | Description |
 |---|---|---|---|
-| `name` | string | yes | Profile name, used by `--profile`, `default_profile`, the palette and the cache file name. |
+| `name` | string | yes | Unique profile name (duplicates are a config error), used by `--profile`, `default_profile`, the palette and the cache file name. |
 | `addr` | string | yes | Server address, e.g. `https://vault.example`. A trailing `/` is ignored when addresses are compared. |
 | `namespace` | string | no | Vault Enterprise namespace. Sent as `X-Vault-Namespace`, added to copied commands and URLs, and passed to the token helper as `VAULT_NAMESPACE`. |
 | `roots` | array of strings | no | Crawl only these `mount/dir` subtrees, instead of discovering mounts and ACL starting points. The first segment is the mount. |

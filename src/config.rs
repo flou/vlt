@@ -279,6 +279,12 @@ pub fn resolve(
     env_addr: Option<String>,
 ) -> anyhow::Result<Config> {
     let mut profiles = file.profiles;
+    // Names key the cache files and `--profile`, so two of the same would clash.
+    for (i, p) in profiles.iter().enumerate() {
+        if profiles[..i].iter().any(|q| q.name == p.name) {
+            bail!("duplicate profile name `{}` in the config file", p.name);
+        }
+    }
     let by_addr =
         |profiles: &[Profile], addr: &str| profiles.iter().position(|p| same_addr(&p.addr, addr));
     let active = if let Some(addr) = cli_addr {
@@ -575,6 +581,23 @@ mod tests {
     #[test]
     fn nothing_configured_is_an_error() {
         assert!(resolve(FileConfig::default(), None, None, None).is_err());
+    }
+
+    #[test]
+    fn duplicate_profile_names_are_rejected() {
+        let dup = r#"
+            [[profile]]
+            name = "prod"
+            addr = "https://a.example"
+            [[profile]]
+            name = "prod"
+            addr = "https://b.example"
+        "#;
+        let err = resolve(file(dup), None, None, None).unwrap_err();
+        assert!(
+            err.to_string().contains("duplicate profile name `prod`"),
+            "{err}"
+        );
     }
 
     #[test]

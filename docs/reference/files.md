@@ -21,16 +21,16 @@ vlt only reads it, except `vlt init-config`, which writes the commented example 
 
 vlt creates the directory with `0700`, and tightens an existing one to `0700` when you own it and it is more open. A shared directory with the sticky bit (such as `/tmp`) or one owned by someone else is left as it is. Not applied on non-Unix platforms.
 
-### `index-<profile>.json`
+### `index-<profile>-<hash>.json`
 
-The path index of one profile. Characters other than letters, digits, `-` and `_` in the profile name become `_`. A session started with `--path` keeps its own file, named after the profile and the paths (`index-staging_secrets_apps_dev_.json`), so its narrow index never replaces the profile's full one.
+The path index of one profile. Characters other than letters, digits, `-` and `_` in the profile name become `_`, and a short hash of the exact name follows, so `prod.eu` and `prod_eu` never share a file (profile names must be unique in the config file). A session started with `--path` keeps its own file, named after the profile and the paths (`index-staging_secrets_apps_dev_-<hash>.json`), so its narrow index never replaces the profile's full one.
 
 - **Contents:** a format version, the server address, the KV v2 mounts, every indexed `mount/path`, the directories that could not be listed, and when the index was built. No values, no metadata, no token.
-- **Permissions:** `0600`, written atomically: a uniquely named temporary file (`index-<profile>.json.<pid>.<random>.tmp`) is created exclusively with `0600`, then renamed over the cache file. A leftover temporary file therefore cannot make the cache looser.
+- **Permissions:** `0600`, written atomically: a uniquely named temporary file (`index-<profile>-<hash>.json.<pid>.<random>.tmp`) is created exclusively with `0600`, then renamed over the cache file. A leftover temporary file therefore cannot make the cache looser.
 - **Written:** after each crawl, and when opening a secret adds it to or removes it from the index.
 - **Read:** at startup and on a profile switch, unless `--no-cache` is given, and by `vlt ls --offline` and `vlt open`. It is ignored when its format version differs from the running vlt's, or when its address differs from the profile's current `addr`; a file without an `addr` field counts as unreadable and is ignored too. It is then replaced after the next crawl. Entries are sorted and deduplicated on load, so a hand-edited file cannot break lookups.
 
-Deleting it is safe: vlt crawls again.
+Deleting it is safe: vlt crawls again. Cache files named `index-<profile>.json`, from versions before the hash was added, are no longer read; delete them at will.
 
 ### `vlt.log`
 
