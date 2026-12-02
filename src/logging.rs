@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use tracing::field::{Field, Visit};
-use tracing::{Event, Subscriber};
+use tracing::{Event, Level, Subscriber};
 use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
 use tracing_subscriber::registry::LookupSpan;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -17,14 +17,33 @@ use tracing_subscriber::{EnvFilter, fmt as fmt_layer};
 /// this is sized to keep a whole startup of a large Vault in view.
 pub const RING_CAPACITY: usize = 2000;
 
+/// One retained log line. The level is stored beside the text because the uptime
+/// prefix grows with the session, so the level cannot be found at a fixed column.
+/// Cloning is cheap: the text is shared.
+#[derive(Debug, Clone)]
+pub struct LogEntry {
+    pub level: Level,
+    pub text: Arc<str>,
+    /// `text.chars().count()`, computed once so wrapping math needs no rescan.
+    pub chars: usize,
+}
+
+impl LogEntry {
+    pub fn new(level: Level, text: Arc<str>) -> Self {
+        let chars = text.chars().count();
+        Self { level, text, chars }
+    }
+}
+
 /// The last log lines, shared with the UI. Cheap to clone: clones share one ring.
 #[derive(Debug, Clone, Default)]
 pub struct LogBuffer {
-    lines: Arc<Mutex<VecDeque<String>>>,
+    lines: Arc<Mutex<VecDeque<LogEntry>>>,
 }
 
 impl LogBuffer {
-    fn push(&self, line: String) {
+    fn push(&self, level: Level, line: String) {
+        let entry = LogEntry::new(level, line.into());
         // A poisoned lock means a writer panicked mid-push; losing a line beats
         // panicking inside the logger.
         let Ok(mut lines) = self.lines.lock() else {
@@ -33,16 +52,27 @@ impl LogBuffer {
         if lines.len() == RING_CAPACITY {
             lines.pop_front();
         }
-        lines.push_back(line);
+        lines.push_back(entry);
     }
 
-    /// The retained lines, oldest first.
-    pub fn lines(&self) -> Vec<String> {
+    /// The retained entries, oldest first. Only reference counts are copied.
+    pub fn entries(&self) -> Vec<LogEntry> {
         self.lines
             .lock()
             .map(|l| l.iter().cloned().collect())
             .unwrap_or_default()
     }
+
+    /// The retained lines, oldest first.
+    pub fn lines(&self) -> Vec<Arc<str>> {
+        self.entries().into_iter().map(|e| e.text).collect()
+    }
+}
+
+/// `   1.234s  INFO message`. The uptime is right-aligned to 8 columns but simply
+/// grows past that after about 2.8 hours; nothing may depend on its width.
+fn format_line(uptime_secs: f64, level: Level, message: &str, fields: &str) -> String {
+    format!("{uptime_secs:>8.3}s {level:>5} {message}{fields}")
 }
 
 /// Collects an event's message and fields into one line.
@@ -84,13 +114,16 @@ where
     fn on_event(&self, event: &Event<'_>, _ctx: Context<'_, S>) {
         let mut visitor = LineVisitor::default();
         event.record(&mut visitor);
-        self.buffer.push(format!(
-            "{:>8.3}s {:>5} {}{}",
-            self.started.elapsed().as_secs_f64(),
-            event.metadata().level(),
-            visitor.message,
-            visitor.fields
-        ));
+        let level = *event.metadata().level();
+        self.buffer.push(
+            level,
+            format_line(
+                self.started.elapsed().as_secs_f64(),
+                level,
+                &visitor.message,
+                &visitor.fields,
+            ),
+        );
     }
 }
 
@@ -165,7 +198,7 @@ pub fn init(dir: Option<&Path>) -> LogHandle {
 mod tests {
     use super::*;
 
-    fn with_ring(f: impl FnOnce()) -> Vec<String> {
+    fn with_ring(f: impl FnOnce()) -> Vec<Arc<str>> {
         let buffer = LogBuffer::default();
         let subscriber = tracing_subscriber::registry().with(RingLayer {
             buffer: buffer.clone(),
@@ -189,6 +222,33 @@ mod tests {
             lines[1]
         );
         assert!(lines[0].trim_start().starts_with("0.0"), "{:?}", lines[0]);
+    }
+
+    #[test]
+    fn entries_keep_their_level_whatever_the_uptime_width() {
+        let buffer = LogBuffer::default();
+        for secs in [1.5, 9_999.0, 10_000.0, 123_456.789] {
+            buffer.push(Level::ERROR, format_line(secs, Level::ERROR, "boom", ""));
+        }
+        let entries = buffer.entries();
+        assert!(entries.iter().all(|e| e.level == Level::ERROR));
+        assert!(entries[2].text.starts_with("10000.000s ERROR boom"));
+        assert_eq!(entries[3].chars, entries[3].text.chars().count());
+    }
+
+    #[test]
+    fn ring_events_record_their_level() {
+        let buffer = LogBuffer::default();
+        let subscriber = tracing_subscriber::registry().with(RingLayer {
+            buffer: buffer.clone(),
+            started: Instant::now(),
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!("w");
+            tracing::debug!("d");
+        });
+        let levels: Vec<Level> = buffer.entries().iter().map(|e| e.level).collect();
+        assert_eq!(levels, [Level::WARN, Level::DEBUG]);
     }
 
     #[cfg(unix)]

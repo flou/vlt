@@ -7,9 +7,11 @@ use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
+use tracing::Level;
 
 use super::{DIM, accent, text};
 use crate::app::{App, CrawlState, LogPanel, TokenState};
+use crate::logging::LogEntry;
 use crate::vault::Endpoint;
 
 /// Draws the panel; returns its body height and line count, for scrolling.
@@ -22,8 +24,10 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, panel: LogPanel) -> (usize, us
     };
     let width = usize::from(rect.width.saturating_sub(2));
     let height = usize::from(rect.height.saturating_sub(2));
-    let lines = body(app, width);
-    let total = lines.len();
+    let head = head(app);
+    let entries = app.log.entries();
+    let log_lines = log_len(&entries, width);
+    let total = head.len() + log_lines;
     let max = total.saturating_sub(height);
     let scroll = if panel.follow {
         max
@@ -35,7 +39,14 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, panel: LogPanel) -> (usize, us
     } else {
         format!(" Log & requests · line {}/{total} ", scroll + 1)
     };
-    let visible: Vec<Line> = lines.into_iter().skip(scroll).take(height).collect();
+    let mut visible: Vec<Line> = head.into_iter().skip(scroll).take(height).collect();
+    let log_skip = scroll.saturating_sub(total - log_lines);
+    visible.extend(log_window(
+        &entries,
+        width,
+        log_skip,
+        height - visible.len(),
+    ));
     f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(visible).block(
@@ -49,8 +60,9 @@ pub fn draw(f: &mut Frame, area: Rect, app: &App, panel: LogPanel) -> (usize, us
     (height, total)
 }
 
-/// The whole body; log lines wrap at `width`.
-pub fn body(app: &App, width: usize) -> Vec<Line<'static>> {
+/// Everything above the log lines: status, request counts, the log heading. Small
+/// and fixed, so it is rebuilt each frame.
+fn head(app: &App) -> Vec<Line<'static>> {
     let mut lines = vec![section("Status")];
     lines.push(kv(
         "profile",
@@ -111,15 +123,46 @@ pub fn body(app: &App, width: usize) -> Vec<Line<'static>> {
     lines.push(Line::default());
 
     lines.push(section("Log (newest last)"));
-    let log = app.log.lines();
-    if log.is_empty() {
-        lines.push(Line::styled("nothing logged yet", DIM));
-    }
-    for line in log {
-        let style = log_style(&line);
-        lines.extend(wrap(&line, width).map(|l| Line::styled(l, style)));
-    }
     lines
+}
+
+/// Rows the log takes at `width`: one placeholder row when empty.
+fn log_len(entries: &[LogEntry], width: usize) -> usize {
+    if entries.is_empty() {
+        return 1;
+    }
+    entries.iter().map(|e| wrapped_len(e.chars, width)).sum()
+}
+
+/// The `take` log rows starting at row `skip`, wrapping only the entries the
+/// window touches.
+fn log_window(entries: &[LogEntry], width: usize, skip: usize, take: usize) -> Vec<Line<'static>> {
+    if entries.is_empty() {
+        return if skip == 0 && take > 0 {
+            vec![Line::styled("nothing logged yet", DIM)]
+        } else {
+            Vec::new()
+        };
+    }
+    let mut out = Vec::new();
+    let mut row = 0;
+    for entry in entries {
+        if out.len() >= take {
+            break;
+        }
+        let n = wrapped_len(entry.chars, width);
+        if row + n > skip {
+            let style = entry_style(entry);
+            out.extend(
+                wrap(&entry.text, width)
+                    .skip(skip.saturating_sub(row))
+                    .take(take - out.len())
+                    .map(|l| Line::styled(l, style)),
+            );
+        }
+        row += n;
+    }
+    out
 }
 
 /// The request counts by endpoint: the exact cost of what vlt has done so far.
@@ -170,21 +213,31 @@ fn kv(key: &str, value: String) -> Line<'static> {
     ])
 }
 
-/// `$HOME/x` as `~/x`, so the path fits.
-/// A ring line is `   1.234s LEVEL message`; colour it by its level.
-fn log_style(line: &str) -> Style {
-    match line.get(10..15).unwrap_or("").trim() {
-        "ERROR" => Style::new().fg(Color::Red),
-        "WARN" => Style::new().fg(Color::Yellow),
-        "DEBUG" | "TRACE" => DIM,
-        _ => Style::new(),
+/// Colours a ring line by the level stored with it.
+fn entry_style(entry: &LogEntry) -> Style {
+    match entry.level {
+        Level::ERROR => Style::new().fg(Color::Red),
+        Level::WARN => Style::new().fg(Color::Yellow),
+        Level::DEBUG | Level::TRACE => DIM,
+        Level::INFO => Style::new(),
     }
 }
 
-/// Hard-wraps `line` at `width` characters, continuation lines indented past the
-/// timestamp and level.
+/// How many rows a line of `chars` characters takes under `wrap`.
+fn wrapped_len(chars: usize, width: usize) -> usize {
+    let width = width.max(INDENT + 10);
+    if chars <= width {
+        1
+    } else {
+        1 + (chars - width).div_ceil(width - INDENT)
+    }
+}
+
+/// Continuation lines of a wrapped log line are indented past the timestamp and level.
+const INDENT: usize = 16;
+
+/// Hard-wraps `line` at `width` characters.
 fn wrap(line: &str, width: usize) -> impl Iterator<Item = String> {
-    const INDENT: usize = 16;
     let chars: Vec<char> = line.chars().collect();
     let width = width.max(INDENT + 10);
     let mut out = Vec::new();
@@ -220,12 +273,78 @@ mod tests {
         assert!(wrapped[1].starts_with(&" ".repeat(16)));
         assert!(wrap("", 40).eq([String::new()]));
     }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+    use crate::logging::LogEntry;
+    use tracing::Level;
+
+    fn entry(level: Level, text: &str) -> LogEntry {
+        LogEntry::new(level, text.into())
+    }
 
     #[test]
-    fn levels_are_coloured() {
-        assert_eq!(log_style("   0.001s ERROR boom").fg, Some(Color::Red));
-        assert_eq!(log_style("   0.001s  WARN hm").fg, Some(Color::Yellow));
-        assert_eq!(log_style("   0.001s DEBUG GET x"), DIM);
-        assert_eq!(log_style("   0.001s  INFO ok").fg, None);
+    fn colour_survives_uptimes_past_ten_thousand_seconds() {
+        let e = entry(Level::ERROR, "12345.678s ERROR boom");
+        assert_eq!(entry_style(&e).fg, Some(Color::Red));
+        let e = entry(Level::WARN, "123456.789s  WARN hm");
+        assert_eq!(entry_style(&e).fg, Some(Color::Yellow));
+        assert_eq!(entry_style(&entry(Level::DEBUG, "99999.999s DEBUG x")), DIM);
+    }
+
+    #[test]
+    fn wrapped_len_agrees_with_wrap() {
+        for width in [1, 20, 26, 40, 80] {
+            for n in [0, 1, 25, 26, 27, 39, 40, 41, 50, 100, 300] {
+                let line = "x".repeat(n);
+                assert_eq!(
+                    wrapped_len(n, width),
+                    wrap(&line, width).count(),
+                    "n={n} width={width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_window_is_the_same_slice_of_the_fully_wrapped_log() {
+        let entries: Vec<LogEntry> = (0..30)
+            .map(|i| {
+                let level = if i % 7 == 0 {
+                    Level::ERROR
+                } else {
+                    Level::INFO
+                };
+                entry(
+                    level,
+                    &format!("{i:>8}.000s {level:>5} {}", "y".repeat(i * 9)),
+                )
+            })
+            .collect();
+        let width = 40;
+        let full: Vec<Line> = entries
+            .iter()
+            .flat_map(|e| wrap(&e.text, width).map(|l| Line::styled(l, entry_style(e))))
+            .collect();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|e| wrapped_len(e.chars, width))
+                .sum::<usize>(),
+            full.len()
+        );
+        for (skip, take) in [
+            (0, 5),
+            (3, 12),
+            (full.len() - 4, 10),
+            (full.len(), 3),
+            (7, 0),
+        ] {
+            let got = log_window(&entries, width, skip, take);
+            let want: Vec<Line> = full.iter().skip(skip).take(take).cloned().collect();
+            assert_eq!(got, want, "skip={skip} take={take}");
+        }
     }
 }
