@@ -30,9 +30,9 @@ addr = "https://vault.staging.example"   # required: the server address
 # starting points. Useful when the token cannot list mount roots.
 # roots = ["secrets/apps"]
 
-# Read the token from this file first. Without it vlt tries VAULT_TOKEN (only
-# when VAULT_ADDR is unset or names this server), the Vault CLI token_helper,
-# then ~/.vault-token.
+# Read the token from this file first. Without it vlt tries VAULT_TOKEN, the
+# Vault CLI token_helper, then ~/.vault-token; VAULT_TOKEN and ~/.vault-token
+# only when VAULT_ADDR names this server, so a token never reaches another Vault.
 # token_file = "~/.vault-token-staging"
 
 # Accent colour, to tell servers apart: a name ("red", "light-blue") or "#rrggbb".

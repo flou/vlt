@@ -82,8 +82,10 @@ At startup vlt picks the active profile with the first rule that applies:
 Per profile, the first that yields a non-empty token:
 
 1. `token_file`.
-2. `VAULT_TOKEN`, if `VAULT_ADDR` is unset or equals the profile's `addr`.
+2. `VAULT_TOKEN`, if `VAULT_ADDR` equals the profile's `addr`.
 3. The `token_helper` in the Vault CLI config (`$VAULT_CONFIG_PATH`, else `~/.vault`), run as `<helper> get` with `VAULT_ADDR` set to the profile's address.
-4. `~/.vault-token`.
+4. `~/.vault-token`, if `VAULT_ADDR` equals the profile's `addr`.
+
+Otherwise the profile has no token and vlt sends no request that needs one; `vlt check` and the log panel (`L`) say why.
 
 See [Choose where vlt gets its token](../how-to/tokens.md).

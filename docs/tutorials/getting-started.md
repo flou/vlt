@@ -89,7 +89,7 @@ vault login -method=oidc
 vlt
 ```
 
-vlt finds the token where the `vault` CLI would. The first start lists every path you can see, which takes from a few seconds to a minute depending on the size of your Vault. Later starts load the saved index at once and refresh it in the background.
+vlt finds the token where the `vault` CLI would, for the server in `VAULT_ADDR`. The first start lists every path you can see, which takes from a few seconds to a minute depending on the size of your Vault. Later starts load the saved index at once and refresh it in the background.
 
 ## Next steps
 

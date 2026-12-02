@@ -33,7 +33,7 @@ The delay is configurable (`clipboard_clear_secs`). Clipboard managers that reco
 
 ## A token goes only to its own server
 
-vlt finds tokens the way the `vault` CLI does, with one extra guard. `VAULT_TOKEN` is used only when `VAULT_ADDR` is unset or names the profile's server. Without the guard, switching from your staging profile to production with a staging `VAULT_TOKEN` exported would send that token to the production server: harmless on its own, but it puts a credential where it doesn't belong and into another server's audit log.
+vlt finds tokens the way the `vault` CLI does, with one extra guard. `VAULT_TOKEN` and `~/.vault-token` hold a single token for the server in `VAULT_ADDR`, so vlt uses them only when `VAULT_ADDR` is set and names the profile's server. Without the guard, `vault login` against production followed by a switch to your staging profile (or `vlt --addr` to another server) would send the production token to staging: it puts a credential where it doesn't belong and into another server's audit log, and a server you don't control could keep it. A profile for any other server needs its own `token_file` or a per-server token helper; until it has one, vlt sends it no request that needs a token, and says why.
 
 The token helper gets the same care: vlt runs it with `VAULT_ADDR` set to the profile's address, so a per-server helper returns the right token. Its stdin and stderr are detached so that it can neither wait for input nor draw over the screen.
 

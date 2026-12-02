@@ -145,6 +145,10 @@ fn draw_header(f: &mut Frame, area: Rect, app: &App) {
             "● no valid token, run vault login then ^R ",
             Style::new().fg(Color::Red),
         ),
+        TokenState::Missing(_) => Span::styled(
+            "● no token for this server, see L ",
+            Style::new().fg(Color::Red),
+        ),
     };
     split_row(f, area, left, Line::from(token));
 }

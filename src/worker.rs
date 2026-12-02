@@ -46,7 +46,7 @@ pub enum AppEvent {
 }
 
 pub fn build_client(profile: &Profile) -> Result<VaultClient, VaultError> {
-    client_with(profile, config::load_token(profile))
+    client_with(profile, Some(config::load_token(profile)?))
 }
 
 /// Without a token the client still works: the first request reports it.
@@ -100,21 +100,35 @@ pub fn spawn(
                 let blocking = profile.clone();
                 let token = tokio::task::spawn_blocking(move || config::load_token(&blocking))
                     .await
-                    .ok()
-                    .flatten();
-                client_with(&profile, token).map(|c| Arc::new(c.with_stats(stats)))
+                    .unwrap_or_else(|e| Err(VaultError::NoToken(e.to_string())));
+                // Without a token the client is still built, for the one request
+                // that needs none (web UI detection); `missing` refuses the rest.
+                let (token, missing) = match token {
+                    Ok(token) => (Some(token), None),
+                    Err(e) => {
+                        tracing::warn!("{e}");
+                        (None, Some(e))
+                    }
+                };
+                let client = client_with(&profile, token).map(|c| Arc::new(c.with_stats(stats)));
+                (client, missing)
             }
         };
-        let mut client = connect().await;
+        let (mut client, mut missing) = connect().await;
         while let Some(cmd) = rx.recv().await {
             if let Command::ReloadToken = cmd {
                 tracing::info!("token reloaded");
-                client = connect().await;
+                (client, missing) = connect().await;
                 continue;
             }
             // A configured web UI needs no client, not even a valid one.
             if let (Command::DetectWebUi, Some(ui)) = (&cmd, profile.web_ui) {
                 let _ = events.send(AppEvent::WebUi(ui));
+                continue;
+            }
+            // No token for this server: nothing that needs one is sent.
+            if let (Some(e), false) = (&missing, matches!(cmd, Command::DetectWebUi)) {
+                let _ = events.send(failure(cmd, e.clone()));
                 continue;
             }
             let client = match &client {

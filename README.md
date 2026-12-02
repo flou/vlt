@@ -21,7 +21,7 @@ cargo install --path .
 
 ## Quick start
 
-Log in as usual (`vault login`), then run `vlt`. It finds the server in `VAULT_ADDR` and the token where the `vault` CLI would. For several servers, `vlt init-config` writes a commented config with profiles to fill in.
+Log in as usual (`vault login`), then run `vlt`. It finds the server in `VAULT_ADDR` and the token where the `vault` CLI would; `VAULT_TOKEN` and `~/.vault-token` are only ever sent to that server. For several servers, `vlt init-config` writes a commented config with profiles to fill in.
 
 Type to search (fzf syntax: `'exact ^prefix suffix$ !not`), `⏎` to open a secret, `r` to reveal a field, `c` to copy it. `esc` hands the keys to the results, `/` returns to the query.
 

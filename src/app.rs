@@ -106,6 +106,8 @@ pub enum TokenState {
         expires_at: Option<Instant>,
     },
     Invalid(String),
+    /// vlt has no token for this server, so it sent none: why, and what to do.
+    Missing(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -543,6 +545,7 @@ impl App {
                     expires_at: ttl.map(|t| Instant::now() + t),
                 };
             }
+            AppEvent::Token(Err(VaultError::NoToken(why))) => self.token = TokenState::Missing(why),
             AppEvent::Token(Err(e)) => self.token = TokenState::Invalid(e.to_string()),
             AppEvent::WebUi(ui) => self.web_ui = ui,
             AppEvent::CrawlProgress(p) => {
@@ -2223,6 +2226,23 @@ mod tests {
             [Effect::Send(Command::ReadMetadata(e))] if *e == entry
         ));
         assert!(app.take_redraw());
+    }
+
+    #[test]
+    fn missing_token_is_kept_apart_from_a_rejected_one() {
+        let mut app = app();
+        let why = "VAULT_TOKEN and ~/.vault-token are used only for …".to_owned();
+        app.update(Action::Event(AppEvent::Token(Err(VaultError::NoToken(
+            why.clone(),
+        )))));
+        assert_eq!(app.token, TokenState::Missing(why.clone()));
+        // The crawl then fails for the same reason; the explanation stays.
+        app.crawl = CrawlState::Running(Progress::default());
+        app.update(Action::Event(AppEvent::CrawlDone(Err(
+            VaultError::NoToken(why.clone()),
+        ))));
+        assert_eq!(app.token, TokenState::Missing(why));
+        assert_eq!(app.crawl, CrawlState::Idle);
     }
 
     #[test]

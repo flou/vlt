@@ -107,6 +107,30 @@ async fn missing_token_stops_before_any_request() {
 }
 
 #[tokio::test]
+async fn ambient_token_for_another_server_is_explained() {
+    let server = MockServer::start().await;
+    let found = FoundToken {
+        source: TokenSource::OtherServer {
+            vault_addr: Some("https://vault.prod.example".into()),
+        },
+        token: None,
+    };
+    let (verdict, out) = report(&server, found).await;
+    assert_eq!(verdict, Verdict::Unusable);
+    assert!(out.contains("token    FAIL none: "), "{out}");
+    assert!(
+        out.contains("VAULT_ADDR is https://vault.prod.example"),
+        "{out}"
+    );
+    assert!(out.contains("token_file"), "{out}");
+    assert!(
+        out.contains(&format!("VAULT_ADDR={}", server.uri())),
+        "{out}"
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn rejected_token_is_unusable() {
     let server = MockServer::start().await;
     get(

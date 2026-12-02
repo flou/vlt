@@ -9,7 +9,7 @@ use std::time::SystemTime;
 use secrecy::SecretString;
 
 use crate::cache::{self, Saved};
-use crate::config::{Config, FoundToken};
+use crate::config::{Config, FoundToken, TokenSource};
 use crate::index::crawler;
 use crate::share::WebUi;
 use crate::ui::text;
@@ -59,11 +59,16 @@ pub async fn run(
     writeln!(out, "index    {}", saved_index(config, cache_dir))?;
 
     let Some(token) = found.token else {
-        writeln!(out, "token    FAIL none from {}", found.source)?;
-        writeln!(
-            out,
-            "\nLog in with `vault login`, or see docs/how-to/tokens.md."
-        )?;
+        if let TokenSource::OtherServer { .. } = found.source {
+            writeln!(out, "token    FAIL none: {}", found.why_none(profile))?;
+            writeln!(out, "\nSee docs/how-to/tokens.md.")?;
+        } else {
+            writeln!(out, "token    FAIL none from {}", found.source)?;
+            writeln!(
+                out,
+                "\nLog in with `vault login`, or see docs/how-to/tokens.md."
+            )?;
+        }
         return Ok(Verdict::Unusable);
     };
     writeln!(out, "token    from {}", found.source)?;

@@ -40,4 +40,4 @@ Application log, appended across runs: startup, profile, index cache, crawl and 
 |---|---|
 | the profile's `token_file` | token |
 | `~/.vault` or `$VAULT_CONFIG_PATH` | the `token_helper` line only |
-| `~/.vault-token` | token, when no other source applies |
+| `~/.vault-token` | token, when no other source applies and `VAULT_ADDR` names the profile's server |

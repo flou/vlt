@@ -32,6 +32,7 @@ use crate::index::Scope;
 use crate::index::crawler;
 use crate::keymap::{self, Keymap, UserKeys};
 use crate::share::WebUi;
+use crate::vault::VaultError;
 
 /// The commented config `vlt init-config` writes.
 pub const EXAMPLE: &str = include_str!("config.example.toml");
@@ -323,15 +324,28 @@ pub fn resolve(
 /// side:
 ///
 /// 1. the profile's `token_file`;
-/// 2. `VAULT_TOKEN`, but only when `VAULT_ADDR` is unset or names this
-///    profile's server, so a token is never sent to another Vault;
+/// 2. `VAULT_TOKEN`, only when `VAULT_ADDR` names this profile's server;
 /// 3. the `token_helper` from the Vault CLI config (`$VAULT_CONFIG_PATH`, else
 ///    `~/.vault`), run as `<helper> get` with `VAULT_ADDR` set to the
 ///    profile's address (e.g. vault-token-helper, which stores one token per
 ///    server);
-/// 4. without a helper, `~/.vault-token` (written by `vault login`).
-pub fn load_token(profile: &Profile) -> Option<SecretString> {
-    find_token(profile).token
+/// 4. without a helper, `~/.vault-token` (written by `vault login`), again only
+///    when `VAULT_ADDR` names this profile's server.
+///
+/// `VAULT_TOKEN` and `~/.vault-token` hold one token for the server in
+/// `VAULT_ADDR`: they say nothing about which server that is, so a profile for
+/// any other server, or any server at all when `VAULT_ADDR` is unset, gets no
+/// token rather than one meant for another Vault. Without a token, the error
+/// says why and what to configure.
+pub fn load_token(profile: &Profile) -> Result<SecretString, VaultError> {
+    token_or_error(find_token(profile), profile)
+}
+
+fn token_or_error(found: FoundToken, profile: &Profile) -> Result<SecretString, VaultError> {
+    match found.token {
+        Some(token) => Ok(token),
+        None => Err(VaultError::NoToken(found.why_none(profile))),
+    }
 }
 
 /// Where a profile's token comes from, for `vlt check`.
@@ -341,6 +355,11 @@ pub enum TokenSource {
     Env,
     Helper(PathBuf),
     VaultTokenFile(PathBuf),
+    /// `VAULT_TOKEN` and `~/.vault-token` were left alone: they belong to the
+    /// server in `VAULT_ADDR` (`None`: unset), not this profile's.
+    OtherServer {
+        vault_addr: Option<String>,
+    },
     /// No home directory, so neither the Vault CLI config nor `~/.vault-token`.
     Nowhere,
 }
@@ -352,6 +371,9 @@ impl std::fmt::Display for TokenSource {
             Self::Env => f.write_str("VAULT_TOKEN"),
             Self::Helper(p) => write!(f, "token helper {}", p.display()),
             Self::VaultTokenFile(p) => write!(f, "{}", p.display()),
+            Self::OtherServer { .. } => {
+                f.write_str("nowhere (VAULT_TOKEN and ~/.vault-token are for another server)")
+            }
             Self::Nowhere => f.write_str("nowhere (no home directory)"),
         }
     }
@@ -366,22 +388,73 @@ pub struct FoundToken {
     pub token: Option<SecretString>,
 }
 
+impl FoundToken {
+    /// Why there is no token for `profile`, and how to get one.
+    pub fn why_none(&self, profile: &Profile) -> String {
+        match &self.source {
+            TokenSource::OtherServer { vault_addr } => {
+                let vault_addr = match vault_addr {
+                    Some(addr) => format!("VAULT_ADDR is {addr}"),
+                    None => "VAULT_ADDR is unset".to_owned(),
+                };
+                format!(
+                    "VAULT_TOKEN and ~/.vault-token are used only for the server in VAULT_ADDR, \
+                     and {vault_addr}. Set token_file in profile {}, configure a Vault \
+                     token_helper, or run with VAULT_ADDR={}",
+                    profile.name, profile.addr
+                )
+            }
+            source => format!("none in {source}: log in with `vault login`"),
+        }
+    }
+}
+
+/// The environment's own credentials: `VAULT_TOKEN` and `VAULT_ADDR`.
+#[derive(Debug, Default)]
+pub struct Ambient {
+    pub token: Option<String>,
+    pub addr: Option<String>,
+}
+
 /// [`load_token`], telling where it looked.
 pub fn find_token(profile: &Profile) -> FoundToken {
     let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    let ambient = Ambient {
+        token: std::env::var("VAULT_TOKEN").ok(),
+        addr: std::env::var("VAULT_ADDR").ok(),
+    };
+    // A token_file needs no Vault CLI config.
+    let helper = profile
+        .token_file
+        .is_none()
+        .then(|| token_helper(home.as_deref()))
+        .flatten();
+    find_token_in(profile, ambient, home.as_deref(), helper)
+}
+
+/// [`find_token`] with the environment, home directory and token helper given.
+fn find_token_in(
+    profile: &Profile,
+    ambient: Ambient,
+    home: Option<&Path>,
+    helper: Option<PathBuf>,
+) -> FoundToken {
+    let vault_addr = ambient.addr.filter(|a| !a.is_empty());
+    let ours = vault_addr
+        .as_deref()
+        .is_some_and(|a| same_addr(a, &profile.addr));
+    let env_token = ambient.token.filter(|t| !t.is_empty() && ours);
     let (source, token) = if let Some(file) = &profile.token_file {
-        let path = expand_home(file, home.as_deref());
+        let path = expand_home(file, home);
         let token = read_token(&path);
         (TokenSource::TokenFile(path), token)
-    } else if let Some(t) = env_token(
-        profile,
-        std::env::var("VAULT_TOKEN").ok(),
-        std::env::var("VAULT_ADDR").ok(),
-    ) {
+    } else if let Some(t) = env_token {
         (TokenSource::Env, Some(t))
-    } else if let Some(helper) = token_helper(home.as_deref()) {
+    } else if let Some(helper) = helper {
         let token = run_helper(&helper, profile);
         (TokenSource::Helper(helper), token)
+    } else if !ours {
+        (TokenSource::OtherServer { vault_addr }, None)
     } else if let Some(home) = home {
         let path = home.join(".vault-token");
         let token = read_token(&path);
@@ -411,16 +484,6 @@ fn expand_home(path: &Path, home: Option<&Path>) -> PathBuf {
 
 fn same_addr(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')
-}
-
-/// `VAULT_TOKEN` belongs to the server in `VAULT_ADDR`; use it for another
-/// profile and the token leaks to the wrong Vault.
-fn env_token(profile: &Profile, token: Option<String>, addr: Option<String>) -> Option<String> {
-    let token = token.filter(|t| !t.is_empty())?;
-    match addr.filter(|a| !a.is_empty()) {
-        Some(addr) if !same_addr(&addr, &profile.addr) => None,
-        _ => Some(token),
-    }
 }
 
 /// The external token helper configured for the Vault CLI, if any.
@@ -694,20 +757,210 @@ mod tests {
         adhoc(addr)
     }
 
+    /// A home directory holding a `~/.vault-token`, removed on drop.
+    struct Home(PathBuf);
+
+    impl Home {
+        fn with_vault_token(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("vlt-home-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(".vault-token"), "s.home\n").unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn ambient(token: Option<&str>, addr: Option<&str>) -> Ambient {
+        Ambient {
+            token: token.map(str::to_owned),
+            addr: addr.map(str::to_owned),
+        }
+    }
+
+    fn token_of(found: &FoundToken) -> Option<String> {
+        use secrecy::ExposeSecret;
+        found.token.as_ref().map(|t| t.expose_secret().to_owned())
+    }
+
+    const A: &str = "https://vault.a.example";
+    const B: &str = "https://vault.b.example";
+
     #[test]
-    fn env_token_only_for_its_own_server() {
-        let p = profile("https://vault.a.example");
-        let t = || Some("s.tok".to_owned());
-        assert_eq!(env_token(&p, t(), None).as_deref(), Some("s.tok"));
-        assert_eq!(
-            env_token(&p, t(), Some("https://vault.a.example/".into())).as_deref(),
-            Some("s.tok")
+    fn vault_token_only_for_the_server_in_vault_addr() {
+        let p = profile(A);
+        let found = find_token_in(&p, ambient(Some("s.env"), Some(A)), None, None);
+        assert_eq!(found.source, TokenSource::Env);
+        assert_eq!(token_of(&found).as_deref(), Some("s.env"));
+
+        let found = find_token_in(
+            &p,
+            ambient(Some("s.env"), Some("https://vault.a.example/")),
+            None,
+            None,
         );
         assert_eq!(
-            env_token(&p, t(), Some("https://vault.b.example".into())),
-            None
+            token_of(&found).as_deref(),
+            Some("s.env"),
+            "a trailing slash is the same server"
         );
-        assert_eq!(env_token(&p, Some(String::new()), None), None);
+
+        let found = find_token_in(&p, ambient(Some("s.env"), Some(B)), None, None);
+        assert_eq!(
+            found.source,
+            TokenSource::OtherServer {
+                vault_addr: Some(B.into())
+            }
+        );
+        assert_eq!(token_of(&found), None);
+
+        // Without VAULT_ADDR nothing says which server VAULT_TOKEN is for.
+        let found = find_token_in(&p, ambient(Some("s.env"), None), None, None);
+        assert_eq!(found.source, TokenSource::OtherServer { vault_addr: None });
+        assert_eq!(token_of(&found), None);
+
+        let found = find_token_in(&p, ambient(Some("s.env"), Some("")), None, None);
+        assert_eq!(found.source, TokenSource::OtherServer { vault_addr: None });
+    }
+
+    #[test]
+    fn vault_token_file_only_for_the_server_in_vault_addr() {
+        let home = Home::with_vault_token("file");
+        let p = profile(A);
+        let found = find_token_in(&p, ambient(None, Some(A)), Some(&home.0), None);
+        assert_eq!(
+            found.source,
+            TokenSource::VaultTokenFile(home.0.join(".vault-token"))
+        );
+        assert_eq!(token_of(&found).as_deref(), Some("s.home"));
+
+        let found = find_token_in(&p, ambient(None, Some(B)), Some(&home.0), None);
+        assert_eq!(
+            found.source,
+            TokenSource::OtherServer {
+                vault_addr: Some(B.into())
+            }
+        );
+        assert_eq!(token_of(&found), None);
+
+        let found = find_token_in(&p, ambient(None, None), Some(&home.0), None);
+        assert_eq!(found.source, TokenSource::OtherServer { vault_addr: None });
+        assert_eq!(token_of(&found), None);
+
+        // A VAULT_TOKEN for another server does not unlock ~/.vault-token either.
+        let found = find_token_in(&p, ambient(Some("s.env"), Some(B)), Some(&home.0), None);
+        assert_eq!(token_of(&found), None);
+    }
+
+    #[test]
+    fn token_file_wins_whatever_the_environment() {
+        let home = Home::with_vault_token("token-file");
+        let file = home.0.join("staging.token");
+        std::fs::write(&file, "s.file").unwrap();
+        let mut p = profile(A);
+        p.token_file = Some(file.clone());
+        for env in [
+            ambient(Some("s.env"), Some(A)),
+            ambient(Some("s.env"), Some(B)),
+            ambient(None, None),
+        ] {
+            let found = find_token_in(&p, env, Some(&home.0), None);
+            assert_eq!(found.source, TokenSource::TokenFile(file.clone()));
+            assert_eq!(token_of(&found).as_deref(), Some("s.file"));
+        }
+    }
+
+    #[test]
+    fn helper_is_asked_whatever_vault_addr_says() {
+        // The helper is told the profile's address, so it answers for that server.
+        let p = profile(A);
+        let helper = PathBuf::from("/nonexistent/vlt-test-helper");
+        for env in [
+            ambient(None, Some(B)),
+            ambient(None, None),
+            ambient(Some("s.env"), Some(B)),
+        ] {
+            let found = find_token_in(&p, env, None, Some(helper.clone()));
+            assert_eq!(found.source, TokenSource::Helper(helper.clone()));
+        }
+        // VAULT_TOKEN for this very server still comes first.
+        let found = find_token_in(&p, ambient(Some("s.env"), Some(A)), None, Some(helper));
+        assert_eq!(found.source, TokenSource::Env);
+    }
+
+    #[test]
+    fn adhoc_profiles_get_the_ambient_token_only_for_vault_addr() {
+        let home = Home::with_vault_token("adhoc");
+        let from_env = resolve(FileConfig::default(), None, None, Some(A.into())).unwrap();
+        let found = find_token_in(
+            from_env.profile(),
+            ambient(Some("s.env"), Some(A)),
+            Some(&home.0),
+            None,
+        );
+        assert_eq!(token_of(&found).as_deref(), Some("s.env"));
+        let found = find_token_in(
+            from_env.profile(),
+            ambient(None, Some(A)),
+            Some(&home.0),
+            None,
+        );
+        assert_eq!(token_of(&found).as_deref(), Some("s.home"));
+
+        // `vault login` against A, then `vlt --addr B`: A's token stays home.
+        let other = resolve(FileConfig::default(), None, Some(B), Some(A.into())).unwrap();
+        let found = find_token_in(
+            other.profile(),
+            ambient(Some("s.env"), Some(A)),
+            Some(&home.0),
+            None,
+        );
+        assert_eq!(token_of(&found), None);
+    }
+
+    #[test]
+    fn no_token_says_why_and_what_to_do() {
+        let mut p = profile(B);
+        p.name = "staging".into();
+        let found = find_token_in(&p, ambient(None, Some(A)), None, None);
+        let why = found.why_none(&p);
+        for part in [
+            "VAULT_ADDR is https://vault.a.example",
+            "token_file",
+            "token_helper",
+            "VAULT_ADDR=https://vault.b.example",
+            "staging",
+        ] {
+            assert!(why.contains(part), "{part} missing from: {why}");
+        }
+        let found = find_token_in(&p, ambient(None, None), None, None);
+        assert!(
+            found.why_none(&p).contains("VAULT_ADDR is unset"),
+            "{}",
+            found.why_none(&p)
+        );
+
+        let found = find_token_in(&p, ambient(None, Some(B)), None, None);
+        assert_eq!(found.source, TokenSource::Nowhere);
+        assert!(found.why_none(&p).contains("vault login"));
+    }
+
+    #[test]
+    fn load_token_reports_a_missing_token_as_an_error() {
+        let err = token_or_error(
+            find_token_in(&profile(B), ambient(Some("s.env"), Some(A)), None, None),
+            &profile(B),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&err, VaultError::NoToken(why) if why.contains("token_file")),
+            "{err}"
+        );
+        assert!(err.is_fatal());
     }
 
     #[test]

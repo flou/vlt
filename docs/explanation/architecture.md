@@ -79,4 +79,4 @@ These are the promises in the [security model](security-model.md), seen from the
 
 ## Error handling
 
-`VaultError` (thiserror) classifies failures so the UI can tell "you may not see this" from "this doesn't exist" and from "nothing will work" (`is_fatal`: bad token, server down). A forbidden directory becomes an unlisted entry; a transient error (429, 5xx) is retried with backoff; anything else stops the crawl, so the previous index is kept rather than replaced by one with holes. Config, keymap and the binary use `anyhow` with context, because their errors go straight to a human.
+`VaultError` (thiserror) classifies failures so the UI can tell "you may not see this" from "this doesn't exist" and from "nothing will work" (`is_fatal`: bad or missing token, server down, redirect). A forbidden directory becomes an unlisted entry; a transient error (429, 5xx) is retried with backoff; anything else stops the crawl, so the previous index is kept rather than replaced by one with holes. Config, keymap and the binary use `anyhow` with context, because their errors go straight to a human.

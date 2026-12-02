@@ -39,6 +39,10 @@ pub enum VaultError {
     /// a control character, which would make the request go to another path.
     #[error("invalid path {0:?}: `.`, `..` and control characters are not allowed")]
     InvalidPath(String),
+    /// Refused by vlt itself, before any request: no token for this server.
+    /// Holds why, and what to configure.
+    #[error("no token: {0}")]
+    NoToken(String),
 }
 
 impl VaultError {
@@ -47,7 +51,7 @@ impl VaultError {
     pub fn is_fatal(&self) -> bool {
         matches!(
             self,
-            Self::Unauthenticated | Self::Unreachable(_) | Self::Redirected(_)
+            Self::Unauthenticated | Self::Unreachable(_) | Self::Redirected(_) | Self::NoToken(_)
         )
     }
 

@@ -68,6 +68,7 @@ pub fn body(app: &App, width: usize) -> Vec<Line<'static>> {
                 None => format!("{name}, does not expire"),
             },
             TokenState::Invalid(e) => format!("invalid: {e}"),
+            TokenState::Missing(why) => format!("none: {why}"),
         },
     ));
     lines.push(kv(

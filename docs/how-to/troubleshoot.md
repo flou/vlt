@@ -24,6 +24,9 @@ The file given with `--config` is missing. Without `--config`, a missing file is
 **`● no valid token, run vault login then ^R`** or **`● token expired …`**
 Log in again in another terminal, then press `^R`. If it persists, vlt is probably reading a different token than you expect; see [Choose where vlt gets its token](tokens.md). A common cause is a `VAULT_TOKEN` exported for another server: vlt ignores it when `VAULT_ADDR` names a different server.
 
+**`● no token for this server, see L`**
+vlt found no token meant for this profile's server and sent nothing. `VAULT_TOKEN` and `~/.vault-token` are used only for the server in `VAULT_ADDR`; press `L` (or run `vlt check`) for the exact reason. Set `token_file` in the profile, configure a token helper, or start vlt with `VAULT_ADDR` set to the profile's address; see [Choose where vlt gets its token](tokens.md).
+
 **`vault unreachable: …`**
 The address is wrong, the VPN is down or the certificate is not trusted. Check with `vault status` using the same `VAULT_ADDR`.
 
